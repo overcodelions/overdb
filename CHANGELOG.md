@@ -7,6 +7,29 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-01
+
+A security release (#215).
+
+### Security
+- **EXPLAIN stays read-only.** **Plan this**, the explain modes and the editor's EXPLAIN accept exactly one statement. On Postgres and Redshift it runs inside a read-only transaction. (#196, #197)
+- **The agent `query` tool refuses SELECTs with side effects.** That covers `pg_terminate_backend`, `dblink`, `lo_export`, advisory locks and `INTO OUTFILE`. Every read-only statement re-applies the statement timeout. (#203)
+- **DynamoDB's read-only check reads comments the way DynamoDB does,** so a write can't pass as a SELECT. (#204)
+- **A saved password only goes to the server it was saved for.** Changing a connection's host, port, user, engine or tunnel asks for the password again. (#201)
+- **Writes and agent access are switched off when a connection is pointed somewhere else,** so a retargeted connection never skips the typed confirmation for prod. (#200)
+- **Local database copies need their admin password from the first start,** and copies read their source read-only. (#198, #199)
+- **TLS verifies the server by default** for new Aurora, Redshift and Cockroach connections, using the Amazon RDS CA bundle that now ships with overdb. `require` with a CA file checks against that CA. Saved connections keep their setting. (#202)
+- **Hosted connection records can only read `OVERDB_SECRET_*` variables,** or names the operator lists in `OVERDB_ALLOWED_SECRET_ENV`. (#206)
+- **Passwords are scrubbed from every error and log line.** The proxy's warm-up login uses the connection's own TLS. (#209, #210)
+- **The renderer can only reach declared IPC channels,** and only from overdb's own page. AI one-shot calls run the CLI with no tools or MCP servers. (#207, #208)
+- **Copy as INSERT escapes MySQL backslashes and quotes table and column names.** (#205)
+- **Release builds run with read-only tokens and without dependency install scripts.** macOS signing secrets only reach the macOS build, and two macOS entitlements the app didn't need are removed. (#211, #213)
+
+### Changed
+- **On Windows and Linux, a new version is announced with a link to its release page** rather than installed automatically. Those builds aren't signed yet. (#212)
+- **Upgrading a hosted server:** records whose password variable is named the old way (`OVERDB_<NAME>_PASSWORD`) stop loading until the variable is renamed to `OVERDB_SECRET_…` or listed in `OVERDB_ALLOWED_SECRET_ENV`. (#206)
+- SECURITY.md describes what overdb does today, and the tests behind it check more. (#214)
+
 ## [0.4.1] - 2026-11-18
 
 ### Added
