@@ -1,5 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { affectedVerb, classify, needsWriteAccess, replaceEnd, severity, splitStatements, statementAt } from './sqlGuard';
+import {
+  affectedVerb,
+  classify,
+  maskSql,
+  needsWriteAccess,
+  replaceEnd,
+  severity,
+  isMultiStatementRefusal,
+  sideEffect,
+  singleStatement,
+  splitStatements,
+  statementAt,
+} from './sqlGuard';
 
 const texts = (sql: string, engine?: 'postgres' | 'mysql' | 'sqlite') =>
   splitStatements(sql, engine).map((s) => s.sql);
@@ -48,6 +60,29 @@ describe('splitStatements', () => {
     expect(texts("select $tag$ a;b $tag$; select 2")).toEqual([
       'select $tag$ a;b $tag$', 'select 2',
     ]);
+  });
+
+  it('does not open a dollar quote on a $ that continues an identifier', () => {
+    // `a$b$` is a column alias. Reading its `$b$` as an opening quote hid
+    // the DROP inside a "string" that closed at the last `$b$`.
+    expect(texts('select 1 as a$b$; drop table t; select $b$ $b$')).toEqual([
+      'select 1 as a$b$', 'drop table t', 'select $b$ $b$',
+    ]);
+    expect(texts('select x$$; select 2')).toEqual(['select x$$', 'select 2']);
+  });
+
+  it("honours backslash escapes in a Postgres E'' string, and only there", () => {
+    // Postgres reads E'\'' as one quote character, so the DROP is a real
+    // statement — and calling the whole line one string would hide it. The
+    // `--'` after it is a comment, so not a statement of its own.
+    expect(texts("select E'\\''; drop table t; --'")).toEqual(["select E'\\''", 'drop table t']);
+    expect(texts("select E'\\\\'; select 2")).toEqual(["select E'\\\\'", 'select 2']);
+    // A plain string ending in a backslash is just a backslash.
+    expect(texts("select 'a\\'; select 2")).toEqual(["select 'a\\'", 'select 2']);
+  });
+
+  it('handles doubled backticks inside a MySQL identifier', () => {
+    expect(texts('select `a``;b` from t; select 2', 'mysql')).toEqual(['select `a``;b` from t', 'select 2']);
   });
 
   it('reports offsets that point back into the original text', () => {
@@ -226,5 +261,133 @@ describe('replaceEnd', () => {
     const doc = 'select 1';
     const [only] = splitStatements(`${doc}`);
     expect(replaceEnd(doc, only.end)).toBe(doc.length);
+  });
+});
+
+describe('singleStatement', () => {
+  it('returns the one statement, without its terminator', () => {
+    expect(singleStatement('select 1;')).toBe('select 1');
+  });
+
+  it('refuses a batch, so EXPLAIN cannot carry a second statement', () => {
+    expect(() => singleStatement('select 1; drop table t')).toThrow(/2 statements/);
+    expect(() => singleStatement('select 1 as a$b$; drop table t; select $b$ $b$')).toThrow(/3 statements/);
+    expect(() => singleStatement('  ')).toThrow(/no statement/);
+  });
+
+  it('does not count a trailing comment or an empty statement', () => {
+    expect(singleStatement('select 1; -- c')).toBe('select 1');
+    expect(singleStatement('select 1;;')).toBe('select 1');
+    expect(singleStatement('select 1; /* x */')).toBe('select 1');
+    expect(singleStatement('select 1; -- c', 'mysql')).toBe('select 1');
+    expect(singleStatement('select 1; # c', 'mysql')).toBe('select 1');
+    expect(() => singleStatement('-- only a note')).toThrow(/no statement/);
+  });
+
+  it('still counts a fragment that is only a string, or a quoted name', () => {
+    expect(splitStatements("select 1; 'acme'")).toHaveLength(2);
+    expect(splitStatements('select 1; $$x$$')).toHaveLength(2);
+    expect(splitStatements('select 1; "a b"')).toHaveLength(2);
+  });
+});
+
+describe('isMultiStatementRefusal', () => {
+  it("recognises the adapter's own refusal and Postgres's", () => {
+    const own = (() => {
+      try {
+        singleStatement('select 1; select 2');
+      } catch (e) {
+        return (e as Error).message;
+      }
+      return '';
+    })();
+    expect(isMultiStatementRefusal(own)).toBe(true);
+    expect(isMultiStatementRefusal('cannot insert multiple commands into a prepared statement')).toBe(true);
+    expect(isMultiStatementRefusal('relation "acme_orders" does not exist')).toBe(false);
+  });
+});
+
+describe('maskSql', () => {
+  it('keeps length and offsets, blanking strings and comments', () => {
+    const sql = "select 'x' /* c */ -- d\nfrom t";
+    const masked = maskSql(sql);
+    expect(masked).toHaveLength(sql.length);
+    expect(masked).toBe(`select ${' '.repeat(16)}\nfrom t`);
+  });
+
+  it('keeps a one-word quoted identifier readable', () => {
+    expect(maskSql('select "pg_sleep"(1)')).toContain('pg_sleep');
+    expect(maskSql('select "a b"')).not.toContain('a b');
+  });
+});
+
+describe('sideEffect', () => {
+  it('lets a plain read through', () => {
+    expect(sideEffect('select * from orders where id = 1')).toBeNull();
+    expect(sideEffect("select 'pg_terminate_backend(1)' as said -- nextval(1)")).toBeNull();
+    // A column that happens to be called sleep is not a call.
+    expect(sideEffect('select sleep from acme_naps', 'mysql')).toBeNull();
+  });
+
+  it.each([
+    'select pg_terminate_backend(123)',
+    'SELECT PG_CANCEL_BACKEND (123)',
+    'select pg_catalog.pg_terminate_backend(123)',
+    'select "pg_terminate_backend"(123)',
+    'select pg_terminate_backend/* gap */(123)',
+    "select * from dblink('host=acme', 'select 1') as t(x int)",
+    "select dblink_exec('host=acme', 'drop table t')",
+    "select lo_export(1234, '/tmp/acme')",
+    "select lo_import('/etc/passwd')",
+    "select pg_read_file('/etc/passwd')",
+    "select pg_read_binary_file('pg_hba.conf')",
+    "select pg_ls_dir('.')",
+    "select pg_file_write('acme', 'x', false)",
+    "select set_config('statement_timeout', '0', false)",
+    'select pg_advisory_lock(1)',
+    'select pg_try_advisory_xact_lock(1)',
+    "select nextval('acme_seq')",
+    "select setval('acme_seq', 1)",
+    "select query_to_xml('select pg_terminate_backend(1)', true, true, '')",
+    'select pg_sleep(600)',
+    'explain analyze select pg_sleep(600)',
+    'select U&"pg\\005fsleep"(1)',
+  ])('refuses %s', (sql) => {
+    expect(sideEffect(sql)).not.toBeNull();
+  });
+
+  it.each([
+    "select * from orders into outfile '/tmp/acme.csv'",
+    "SELECT 1 INTO DUMPFILE '/tmp/acme'",
+    'select sleep(10)',
+    "select benchmark(100000000, md5('acme'))",
+    "select get_lock('acme', 10)",
+    'select `sleep`(10)',
+  ])('refuses %s on MySQL', (sql) => {
+    expect(sideEffect(sql, 'mysql')).not.toBeNull();
+  });
+
+  it('does not take a CTE named like a function for a call', () => {
+    expect(sideEffect('with lo_export(a) as (select 1) select * from lo_export')).toBeNull();
+    expect(sideEffect('with recursive sleep(n) as (values (1)) select * from sleep')).toBeNull();
+    expect(sideEffect('with acme as (select 1), lo_export (a, b) as materialized (select 1, 2) select * from lo_export')).toBeNull();
+    // A call with a column definition list in FROM is still the call.
+    expect(sideEffect("select * from acme, dblink(conn, q) as (a int)")).not.toBeNull();
+    expect(sideEffect('select f(x), lo_export(a) as y from t')).not.toBeNull();
+    // And a real call inside the CTE body is still seen.
+    expect(sideEffect("with lo_export(a) as (select lo_export(1, '/tmp/acme')) select 1")).not.toBeNull();
+  });
+
+  it("takes a qualified sleep for somebody's own function, but not pg_catalog's", () => {
+    expect(sideEffect('select t.sleep (x) from acme t')).toBeNull();
+    expect(sideEffect('select acme.sleep(1)', 'mysql')).toBeNull();
+    expect(sideEffect('select pg_catalog.pg_sleep(1)')).not.toBeNull();
+    expect(sideEffect('select pg_catalog . pg_sleep (1)')).not.toBeNull();
+    expect(sideEffect('select "pg_catalog"."pg_sleep"(1)')).not.toBeNull();
+    expect(sideEffect('select pg_catalog.pg_terminate_backend(1)')).not.toBeNull();
+  });
+
+  it('does not see a MySQL double-quoted string as a call', () => {
+    expect(sideEffect('select "sleep(1)"', 'mysql')).toBeNull();
   });
 });

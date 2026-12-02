@@ -79,7 +79,7 @@ describe('sendToOvercli', () => {
 describe('sendConnectionToOvercli', () => {
   const hosted: HostedConnection = {
     id: 'c1', name: 'shop-staging', env: 'staging', engine: 'postgres', host: 'db.internal', user: 'agents_ro',
-    credential: { source: 'secret', env: 'OVERDB_SHOP_STAGING_PASSWORD' },
+    credential: { source: 'secret', env: 'OVERDB_SECRET_SHOP_STAGING_PASSWORD' },
   };
 
   it('refuses an overcli that has an inbox but no connections folder, and writes nothing', () => {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import type { Cell, ColumnMeta } from '@shared/types';
+import type { Cell, ColumnMeta, Engine } from '@shared/types';
 import { formatRows, insertTarget, nullBehaviour, type ExportFormat } from '@shared/exportRows';
 import { needsValue, type FilterOp, type GridFilter } from '@shared/gridView';
 import { CellView, isNumericKind } from './Cell';
@@ -37,9 +37,13 @@ export function ResultGrid({
   onFilter,
   canEdit,
   onEditCell,
+  engine,
 }: {
   columns: ColumnMeta[];
   rows: Cell[][];
+  /// Whose SQL a copy-as-INSERT is written in — MySQL escapes and quotes
+  /// differently, and the wrong one breaks the statement or the data.
+  engine?: Engine;
   sort?: { column: string; direction: 'asc' | 'desc' } | null;
   sortable?: boolean;
   onSort?(column: string): void;
@@ -99,7 +103,7 @@ export function ResultGrid({
       const s = sel ? norm(sel) : { top: 0, bottom: rows.length - 1, left: 0, right: columns.length - 1 };
       const cols = columns.slice(s.left, s.right + 1);
       const body = rows.slice(s.top, s.bottom + 1).map((r) => r.slice(s.left, s.right + 1));
-      const text = formatRows(cols, body, format, { headers, nullAs });
+      const text = formatRows(cols, body, format, { headers, nullAs, engine });
       await window.overdb.invoke('app:copyText', text);
       setMenu(null);
       const n = body.length;

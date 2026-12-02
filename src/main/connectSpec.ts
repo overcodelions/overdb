@@ -6,8 +6,34 @@
 // Electron-free: src/db/noElectron.test.ts walks the headless entry's
 // imports and reaches this file.
 
+import fs from 'node:fs';
+import path from 'node:path';
 import type { Connection } from '../shared/types';
 import type { ConnectSpec } from '../db/adapter';
+
+/// The file electron-builder's `extraResources` puts next to the app.
+const RDS_BUNDLE = 'rds-global-bundle.pem';
+
+/// Where Amazon's RDS CA bundle is on this machine, or undefined when this
+/// build did not ship one.
+///
+/// Resolved here, in main, and handed to the connection host as a path in
+/// the spec: the host may be plain node (`overdb serve --mcp`), where
+/// neither `process.resourcesPath` nor anything else Electron knows is
+/// there to ask. Packaged, the bundle sits in the app's resources folder;
+/// in a dev checkout, and for the headless entry run from one, it is the
+/// repo's own resources/ two levels above dist/main. Checked for existence
+/// so a missing file costs the bundle, not the connection.
+export function rdsCaBundlePath(
+  resourcesPath: string | undefined = (process as { resourcesPath?: string }).resourcesPath,
+  here: string = __dirname,
+): string | undefined {
+  const candidates = [
+    ...(resourcesPath ? [path.join(resourcesPath, RDS_BUNDLE)] : []),
+    path.join(here, '..', '..', 'resources', RDS_BUNDLE),
+  ];
+  return candidates.find((p) => fs.existsSync(p));
+}
 
 export function defaultPort(conn: Connection): number {
   return conn.engine === 'mysql' ? 3306 : 5432;
@@ -39,6 +65,9 @@ export function specFor(
     password: credential.password,
     ssl: conn.ssl,
     ...(conn.tlsServerName ? { tlsServerName: conn.tlsServerName } : {}),
+    // Every spec carries it; src/db/tls.ts trusts it only for an RDS or
+    // Redshift host that has no CA file of its own.
+    awsCaBundle: rdsCaBundlePath(),
     sslRootCert: conn.sslRootCert,
     sslCert: conn.sslCert,
     sslKey: conn.sslKey,
@@ -55,7 +84,16 @@ export function specFor(
   // in the password field. Sending one over a plaintext socket hands it to
   // anyone on the path. This is not a preference, so it is not a checkbox:
   // the connection is encrypted or the token is not sent.
-  if (conn.secretSource === 'aws-iam' && (!spec.ssl || spec.ssl === 'disable')) {
+  //
+  // The floor is `require`, not verify-full. A saved IAM connection that
+  // works today may be MySQL through an SSH tunnel, a CNAME or bare IP in
+  // front of the instance, or a China-region host, and verifying the name
+  // would break every one of them on upgrade. New IAM connections start at
+  // verify-full from the form's defaults; a mode the user chose, `require`
+  // or stricter, is left exactly as they set it. `prefer` is not a mode
+  // here, but an imported record can still carry it, and it means plaintext
+  // is acceptable, so it is upgraded too.
+  if (conn.secretSource === 'aws-iam' && (!spec.ssl || spec.ssl === 'disable' || (spec.ssl as string) === 'prefer')) {
     spec.ssl = 'require';
   }
 

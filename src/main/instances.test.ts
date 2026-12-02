@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { cloneDir, compareVersions, makeDistinct, pickMysqld, settingFlags } from './instances';
+import { cloneDir, compareVersions, copyAdminPassword, makeDistinct, mysqlInitArgs, mysqlString, pickMysqld, postgresInitArgs, rootPasswordSql, settingFlags } from './instances';
 
 describe('compareVersions', () => {
   it('compares numerically, not as text', () => {
@@ -69,5 +69,41 @@ describe('the settings a copy starts with', () => {
   it('drops a value with anything a setting never holds', () => {
     expect(settingFlags({ sql_mode: "ANSI' --init-file=/x" })).toEqual([]);
     expect(settingFlags(undefined)).toEqual([]);
+  });
+});
+
+describe('a copy is never without its superuser password', () => {
+  it('has MySQL set root’s password while initializing, from a file it is given', () => {
+    const args = mysqlInitArgs('/x/data', '/x/initialize.log', '/x/initialize.sql');
+    expect(args).toContain('--init-file=/x/initialize.sql');
+    expect(args[0]).toBe('--no-defaults');
+  });
+
+  it('has initdb take the password from a file and ask for it on every login', () => {
+    const args = postgresInitArgs('/x/data', '/x/initdb.pw');
+    expect(args).toContain('--pwfile=/x/initdb.pw');
+    expect(args).toContain('--auth=scram-sha-256');
+    expect(args.some((a) => /trust/.test(a))).toBe(false);
+  });
+
+  it('writes the password as one literal MySQL reads back exactly, on one line', () => {
+    expect(mysqlString("it's")).toBe("'it\\'s'");
+    expect(mysqlString('a\\b')).toBe("'a\\\\b'");
+    expect(mysqlString('two\nlines\r\0')).toBe("'two\\nlines\\r\\0'");
+    const sql = rootPasswordSql("p'w\n; DROP USER root", ['localhost', '::1'], true);
+    expect(sql.trim().split('\n')).toEqual([
+      "ALTER USER IF EXISTS 'root'@'localhost' IDENTIFIED BY 'p\\'w\\n; DROP USER root';",
+      "ALTER USER IF EXISTS 'root'@'::1' IDENTIFIED BY 'p\\'w\\n; DROP USER root';",
+    ]);
+    expect(rootPasswordSql('pw', ['localhost'])).toBe("ALTER USER 'root'@'localhost' IDENTIFIED BY 'pw';\n");
+  });
+
+  it('keeps your own superuser password only when it is a real one', () => {
+    const random = () => 'random-acme';
+    expect(copyAdminPassword({ user: 'root', password: 'acme-pw' }, 'root', random)).toBe('acme-pw');
+    expect(copyAdminPassword({ user: 'root', password: '' }, 'root', random)).toBe('random-acme');
+    expect(copyAdminPassword({ user: 'postgres', password: 'a\nb' }, 'postgres', random)).toBe('random-acme');
+    expect(copyAdminPassword({ user: 'app', password: 'acme-pw' }, 'root', random)).toBe('random-acme');
+    expect(copyAdminPassword(null, 'root', random)).toBe('random-acme');
   });
 });

@@ -65,6 +65,29 @@ describe('TLS', () => {
     expect(d.cause).toMatch(/trust store/);
   });
 
+  it('says both ways out of a chain that did not verify: a CA file, or Require on purpose', () => {
+    const d = diagnose({ ...pg, ssl: 'verify-full', error: 'unable to get local issuer certificate' });
+    expect(d.cause).toMatch(/CA file/);
+    expect(d.cause).toMatch(/Require/);
+  });
+
+  it('mentions the shipped RDS bundle for an Amazon host', () => {
+    const d = diagnose({
+      ...pg,
+      host: 'acme.cluster-abc123.us-east-1.rds.amazonaws.com',
+      ssl: 'verify-full',
+      error: 'self signed certificate in certificate chain',
+    });
+    expect(d.cause).toMatch(/Amazon RDS bundle/);
+  });
+
+  // `require` with a CA file is verify-ca, so the file is what failed.
+  it('blames the CA file, not the mode, when set to require', () => {
+    const d = diagnose({ ...pg, ssl: 'require', error: 'unable to verify the first certificate' });
+    expect(d.cause).toMatch(/CA file set under SSL/);
+    expect(d.fixes.map((f) => f.set?.ssl)).not.toContain('require');
+  });
+
   // A name mismatch means the chain verified and only the hostname did not,
   // so dropping to `require` would throw away a check that just passed.
   it('offers Verify CA when the certificate names another host', () => {

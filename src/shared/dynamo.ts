@@ -88,8 +88,76 @@ export function statementKind(sql: string): DynamoStatementKind {
   return word[1].toLowerCase() as DynamoStatementKind;
 }
 
+/// PartiQL's lexical layer, read once, left to right.
+///
+/// This used to be two regex passes — `--` comments out first, then `/* */`
+/// — and the order was the bug: in `/*--*/UPDATE "t" SET a = '\n*/ select'`
+/// the first pass ate `--*/UPDATE …` as a line comment, the second joined
+/// what was left into one block comment, and the statement classified as a
+/// SELECT. On DynamoDB that classification IS the read-only check (see the
+/// adapter's header), so it has to read the text the way DynamoDB does: a
+/// comment opener inside a string or a quoted name is just text, and a
+/// comment is whichever kind opens first.
+///
+/// `code` is the statement with each comment replaced by a space; strings
+/// and quoted names are kept, because parseTarget and the WHERE analysis
+/// read them.
+export function scanPartiql(sql: string): { code: string; hasComment: boolean } {
+  let code = '';
+  let hasComment = false;
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (ch === '-' && next === '-') {
+      hasComment = true;
+      while (i < sql.length && sql[i] !== '\n') i += 1;
+      code += ' ';
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      hasComment = true;
+      i += 2;
+      while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1;
+      i = Math.min(i + 2, sql.length);
+      code += ' ';
+      continue;
+    }
+    // A string literal or a quoted name. Both escape their quote by
+    // doubling it; neither knows a backslash.
+    if (ch === "'" || ch === '"') {
+      const from = i;
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === ch) {
+          if (sql[i + 1] === ch) {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      code += sql.slice(from, i);
+      continue;
+    }
+    code += ch;
+    i += 1;
+  }
+  return { code, hasComment };
+}
+
 function stripComments(sql: string): string {
-  return sql.replace(/--[^\n]*/g, ' ').replace(/\/\*[\s\S]*?\*\//g, ' ');
+  return scanPartiql(sql).code;
+}
+
+/// Whether the statement carries a comment anywhere outside its strings.
+/// The read-only check does not refuse these: it classifies, and sends,
+/// the comment-free `code` from scanPartiql, so a comment cannot make the
+/// statement read as one thing here and run as another at AWS.
+export function hasComment(sql: string): boolean {
+  return scanPartiql(sql).hasComment;
 }
 
 /// Attributes compared with `=` at the top level of the WHERE clause.

@@ -15,11 +15,12 @@ import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
-import { Store } from './store';
+import { Store, settleArms } from './store';
 import { CatalogStore } from './catalogStore';
 import * as db from './dbSupervisor';
-import { resolveWithTunnel } from './credentials';
-import { copySecret, deleteSecret, hasSecret, isEncryptionAvailable, secretsBackend, setSecret } from './secrets';
+import { resolveWithTunnel, secretEndpoint } from './credentials';
+import { bindSecret, copySecret, deleteSecret, hasSecret, isEncryptionAvailable, secretsBackend, setSecret } from './secrets';
+import { isTrustedSender } from './ipcGuard';
 import { readOpSecret } from './credentialImport/onePassword';
 import { runSecretCommand } from './credentialImport/command';
 import { readEnvFileVar } from './credentialImport/envFile';
@@ -44,7 +45,7 @@ import { isRedshift, type Variant } from '../shared/engines';
 import { referencedSchemas } from '../shared/qualifiedRefs';
 import { filterTableNames } from '../shared/tableFilter';
 import { clampScale } from '../shared/uiScale';
-import { classify } from '../shared/sqlGuard';
+import { classify, isMultiStatementRefusal } from '../shared/sqlGuard';
 import { bindFor } from '../shared/params';
 import * as writeGate from './writeGate';
 import { discoverLocal } from './discoverLocal';
@@ -55,7 +56,7 @@ import { installMenu } from './menu';
 import { serveMcp } from './mcpServe';
 import { createSample } from './sample';
 import { initAutoUpdater, quitAndInstall } from './updater';
-import { detectTools, extractSql, runInvestigation, runOneShot, type AiTool } from './ai';
+import { detectTools, extractSql, isAiTool, runInvestigation, runOneShot, type AiTool } from './ai';
 import { investigatePrompt, revisePrompt, scriptPrompt, type SeedPromptInput } from './seedPrompts';
 import {
   SEED_MAX_ROWS,
@@ -105,7 +106,7 @@ import { findLinks, parseRecipe, plansFromRecipe, type BaselineRecipe, type Find
 import { buildPlan, type BuildProgress } from '../shared/baselineBuild';
 import type { Cell } from '../shared/types';
 import { baselineCodePrompt, type BaselineCodeInput } from './baselinePrompts';
-import { devInstanceRefusal, type ProxyConfig, type ProxyTarget } from '../shared/instances';
+import { devInstanceRefusal, type ProxyConfig, type ProxyTarget, type TicketState } from '../shared/instances';
 import * as instances from './instances';
 import * as baselines from './baselines';
 import { resolve as resolveCredentials } from './credentials';
@@ -135,12 +136,8 @@ const ICON_PATH = path.resolve(__dirname, '..', '..', 'build', 'icon.png');
 
 let mainWindow: BrowserWindow | null = null;
 
-/// Remove a known secret value from text on its way to the renderer.
-/// Only exact substrings, which is all a driver ever echoes.
-function redact(text: string, secret: string | undefined): string {
-  if (!secret) return text;
-  return text.split(secret).join('••••••');
-}
+/// The page the window loads, for the IPC sender check — see ipcGuard.ts.
+const APP_PAGE = { devUrl: isDev ? DEV_URL : undefined, indexFile: path.join(__dirname, '..', 'renderer', 'index.html') };
 
 /// Colour behind the renderer — painted before the first frame, and
 /// visible at the window's edges during a resize. It has to follow the
@@ -197,7 +194,7 @@ function createWindow(): void {
     // set OPEN_DEVTOOLS=1 to have them open on launch.
     if (process.env.OPEN_DEVTOOLS === '1') mainWindow.webContents.openDevTools({ mode: 'undocked' });
   } else {
-    mainWindow.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
+    mainWindow.loadFile(APP_PAGE.indexFile);
   }
 
   mainWindow.webContents.on('did-finish-load', () => applyScale(Store.load().settings.uiScale));
@@ -235,15 +232,112 @@ function isSafeExternalUrl(url: string): boolean {
   }
 }
 
+/// Every handler registered after this answers only overdb's own window.
+///
+/// Done by wrapping `ipcMain.handle` itself rather than each registration,
+/// so a handler added later cannot forget it — and so every registration
+/// is still a plain ipcMain.handle call with its channel name first, which
+/// is what the contract tests parse. Throwing is the refusal: the caller
+/// gets a rejected promise.
+function guardIpcSenders(): void {
+  const handle = ipcMain.handle.bind(ipcMain);
+  ipcMain.handle = (channel, listener) =>
+    handle(channel, (event, ...args) => {
+      if (!isTrustedSender(event, mainWindow, APP_PAGE)) {
+        console.error(`[ipc] refused ${channel} from ${event.senderFrame?.url ?? 'a frame that is gone'}`);
+        throw new Error(`${channel} is only answered for overdb's own window.`);
+      }
+      return listener(event, ...args);
+    });
+}
+
+/// Whether a stored password may be read for this connection at all.
+function usesStoredSecret(conn: Connection): boolean {
+  return !!conn.secretRef && (conn.secretSource ?? 'stored') === 'stored';
+}
+
+/// Pin passwords saved before endpoints were recorded to the connection as
+/// it stands now, at launch — before anything the window sends can move
+/// it. Otherwise "trust on first use" would trust whatever host the first
+/// use named, which is the exact thing being guarded against.
+function adoptLegacySecrets(): void {
+  for (const conn of Store.load().connections) {
+    if (usesStoredSecret(conn)) bindSecret(conn.secretRef!, secretEndpoint(conn));
+  }
+}
+
+/// A connection main has just made — a branch's, a proxy's — whose
+/// password main copied for it. The copy is unbound (see copySecret), and
+/// is bound here to the endpoint main chose, so it cannot follow the row
+/// anywhere the window later points it.
+function bindMinted<T extends Connection | null | undefined>(conn: T): T {
+  if (conn && usesStoredSecret(conn)) bindSecret(conn.secretRef!, secretEndpoint(conn), { force: true });
+  return conn;
+}
+
+/// The connections in `incoming` that point somewhere other than their
+/// saved selves: new ones, and ones whose host, port or database moved.
+function movedEndpoints(stored: readonly Connection[], incoming: readonly Connection[]): Connection[] {
+  const byId = new Map(stored.map((c) => [c.id, c]));
+  return incoming.filter((c) => {
+    const before = byId.get(c.id);
+    return !before || before.port !== c.port || secretEndpoint(before) !== secretEndpoint(c);
+  });
+}
+
+/// Connections main itself put where they now point: a branch at the port
+/// its copy is running on. Synchronous, from branch records read before
+/// the save began, so the handler can load the store and save it with
+/// nothing awaited in between.
+function vouchedEndpoints(stored: readonly Connection[], incoming: readonly Connection[], tickets: readonly TicketState[]): Set<string> {
+  const out = new Set<string>();
+  for (const c of movedEndpoints(stored, incoming)) {
+    const t = tickets.find((x) => x.connectionId === c.id);
+    if (t && t.port && c.port === t.port && c.host === '127.0.0.1' && !c.tunnel?.target?.trim()) out.add(c.id);
+  }
+  return out;
+}
+
 function registerIpc(): void {
+  guardIpcSenders();
+  adoptLegacySecrets();
+
   ipcMain.handle('store:load', () => Store.load());
-  ipcMain.handle('store:saveConnections', (_e, connections: Connection[]) => {
-    // A connection whose database changed must not keep an override from
-    // before the edit — that is how the picker and the session drift apart.
+  ipcMain.handle('store:saveConnections', async (_e, incoming: Connection[]) => {
+    // The branch records are the one thing here that has to be awaited, so
+    // they are read first, and only when something moved (they come from
+    // the helper when it runs). Everything after is synchronous: the store
+    // is loaded fresh and saved with no await between the two, so a save
+    // or a conn:setWrites that landed meanwhile is the `stored` the arms
+    // are settled against, not reverted by a list read before it.
+    const tickets = movedEndpoints(Store.load().connections, incoming).length
+      ? await baselines.tickets().catch((): TicketState[] => [])
+      : [];
+    const stored = Store.load().connections;
+    const vouched = vouchedEndpoints(stored, incoming, tickets);
+    // The arms come from main's copy, never the window's — see settleArms.
+    const connections = settleArms(stored, incoming, vouched);
     for (const next of connections) {
-      const before = Store.load().connections.find((c) => c.id === next.id);
+      const before = stored.find((c) => c.id === next.id);
+      // A connection whose database changed must not keep an override from
+      // before the edit — that is how the picker and the session drift apart.
       if (before && (before.database !== next.database || before.host !== next.host)) {
         db.forgetSchema(next.id);
+      }
+      if (!usesStoredSecret(next)) continue;
+      if (!before) {
+        // A new row: its password was stored a moment ago (import, add)
+        // under the row's own id, with nothing to bind it to yet. This is
+        // that moment. Only its own id — a new row naming some other ref
+        // must not be how that ref gets bound.
+        if (next.secretRef === next.id) bindSecret(next.secretRef, secretEndpoint(next));
+      } else if (vouched.has(next.id)) {
+        // A branch that restarted on another port: still the same copy.
+        bindSecret(next.secretRef!, secretEndpoint(next), { force: true });
+      } else if (next.secretRef === before.secretRef) {
+        // Pin an unbound password to where the row pointed BEFORE this
+        // save, so moving the row cannot carry it along.
+        bindSecret(next.secretRef!, secretEndpoint(before));
       }
     }
     Store.saveConnections(connections);
@@ -387,7 +481,10 @@ function registerIpc(): void {
   ipcMain.handle('import:commit', (_e, args: { sourceId: string; connectionId: string }) => {
     const value = takeScannedPassword(args.sourceId);
     if (!value) return { stored: false, encrypted: false };
-    setSecret(args.connectionId, value);
+    // Usually before the row is saved, so there is nothing to bind to yet;
+    // saveConnections binds it to the row that arrives.
+    const conn = Store.load().connections.find((c) => c.id === args.connectionId);
+    setSecret(args.connectionId, value, conn ? secretEndpoint(conn) : undefined);
     return { stored: true, encrypted: isEncryptionAvailable() };
   });
 
@@ -396,16 +493,28 @@ function registerIpc(): void {
     backend: secretsBackend(),
   }));
 
+  // The password is for the connection AS SAVED: the window saves the
+  // record first and the password second (see updateConnection), so an
+  // edited host and a retyped password end up bound together. A password
+  // for a row not saved yet is bound when the row arrives.
   ipcMain.handle('conn:setSecret', (_e, args: { connectionId: string; value: string }) => {
-    setSecret(args.connectionId, args.value);
+    const conn = Store.load().connections.find((c) => c.id === args.connectionId);
+    setSecret(args.connectionId, args.value, conn ? secretEndpoint(conn) : undefined);
     return { ok: true, encrypted: isEncryptionAvailable() };
   });
 
-  ipcMain.handle('conn:hasSecret', (_e, connectionId: string) => hasSecret(connectionId));
+  ipcMain.handle('conn:hasSecret', (_e, connectionId: string) => {
+    const conn = Store.load().connections.find((c) => c.id === connectionId);
+    return hasSecret(connectionId, conn ? secretEndpoint(conn) : undefined);
+  });
 
-  ipcMain.handle('conn:copySecret', (_e, args: { fromId: string; toId: string }) =>
-    copySecret(args.fromId, args.toId),
-  );
+  // The copy stays bound to the original's endpoint: a duplicate edited to
+  // point somewhere else asks for its own password instead of taking this
+  // one there. See copySecret.
+  ipcMain.handle('conn:copySecret', (_e, args: { fromId: string; toId: string }) => {
+    const source = Store.load().connections.find((c) => (c.secretRef ?? c.id) === args.fromId);
+    return copySecret(args.fromId, args.toId, { bindTo: source ? secretEndpoint(source) : undefined });
+  });
 
   // Reports whether a credential source WORKS. It deliberately reports the
   // value's LENGTH rather than the value: the form needs to tell you the
@@ -510,6 +619,10 @@ function registerIpc(): void {
   ipcMain.handle('conn:test', async (_e, draft: ConnectionDraft): Promise<ConnectionTestResult> => {
     // A draft is not a Connection: it has no id until it is saved, and the
     // fields it does have are whatever has been typed so far.
+    const saved = draft.id ? Store.load().connections.find((c) => c.id === draft.id) : undefined;
+    // A typed password is the one being tested; the stored one is not read.
+    const useStored = draft.secretSource === 'stored' && !!draft.id && !draft.password;
+    const secretRef = useStored ? saved?.secretRef ?? draft.id : undefined;
     const conn: Connection = {
       ...draft,
       id: draft.id ?? 'draft',
@@ -517,8 +630,13 @@ function registerIpc(): void {
       env: draft.env ?? 'other',
       // Reading the stored password is only meaningful for a connection
       // that already exists — a new one has nothing under its id yet.
-      secretRef: draft.secretSource === 'stored' && draft.id ? draft.id : undefined,
+      secretRef,
     };
+    // The stored password is for the connection as SAVED. Pin an unbound
+    // one there before resolving, so a draft that changed the host, port,
+    // user or tunnel is refused (credentials.ts says so) rather than
+    // adopted as the password's new home.
+    if (secretRef && saved) bindSecret(secretRef, secretEndpoint(saved));
 
     // A tunnel of its own, so testing a draft cannot disturb the tunnel a
     // live session is using — the same reason db.probe forks its own host.
@@ -546,7 +664,7 @@ function registerIpc(): void {
         // Postgres and MySQL both echo connection parameters into some
         // errors. The password must not come back through the seam it was
         // never allowed to cross.
-        error: result.error ? redact(result.error, spec.password) : undefined,
+        error: result.error ? db.scrub(result.error, spec) : undefined,
       };
     } finally {
       closeTunnel(tunnelKey);
@@ -577,6 +695,9 @@ function registerIpc(): void {
           if (started.port !== conn.port) {
             conn = { ...conn, port: started.port };
             Store.saveConnections(Store.load().connections.map((c) => (c.id === connectionId ? { ...c, port: started.port } : c)));
+            // Main moved it, to the copy main just started: its password
+            // moves with it.
+            bindMinted(conn);
           }
           mainWindow?.webContents.send('main:event', {
             kind: 'ticket:started', ticketId: branch.id, connectionId, port: started.port,
@@ -589,16 +710,16 @@ function registerIpc(): void {
         }
       }
     }
+    let spec: Awaited<ReturnType<typeof resolveWithTunnel>> | undefined;
     try {
-      const spec = await resolveWithTunnel(conn, connectionId);
+      spec = await resolveWithTunnel(conn, connectionId);
+      // Errors and a ping's own `error` come back scrubbed by the
+      // supervisor (db.scrub): some drivers echo connection parameters
+      // inside an error, and the credential must not reach the window
+      // through a failure path when it may not through a successful one.
       const ping = (await db.openConnection(connectionId, spec)) as {
         ok: boolean; serverVersion?: string; error?: string; variant?: Variant;
       };
-      // Same rule as conn:test, for the same reason: some drivers echo
-      // connection parameters back inside an error, and the credential
-      // must not reach the window through a failure path when it is not
-      // allowed to reach it through a successful one.
-      if (ping.error) ping.error = redact(ping.error, spec.password);
 
       // The server just told us what it actually is. Record it, so the
       // sidebar can say "Redshift" rather than "postgres" on every future
@@ -612,7 +733,7 @@ function registerIpc(): void {
       }
       return ping;
     } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+      return { ok: false, error: db.scrub(err instanceof Error ? err.message : String(err), spec) };
     }
   });
 
@@ -652,9 +773,9 @@ function registerIpc(): void {
       ok?: boolean;
       error?: string;
     };
-    // Same redaction rule as conn:open: a driver that echoes the DSN back
-    // inside an error must not carry the password to the window.
-    if (!ping?.ok) throw new Error(redact(ping?.error ?? 'Could not connect.', spec.password));
+    // Already scrubbed by the supervisor; scrubbed again here because this
+    // is the last stop before the window, and it costs nothing.
+    if (!ping?.ok) throw new Error(db.scrub(ping?.error ?? 'Could not connect.', spec));
   }
 
   ipcMain.handle(
@@ -1181,6 +1302,7 @@ function registerIpc(): void {
         revise?: { previous: SeedInvestigation; instruction: string };
       },
     ) => {
+      if (!isAiTool(args.tool)) return { ok: false as const, error: 'Unknown AI tool.' };
       let cancelled = false;
       seedJobs.set(args.jobId, { cancel: () => (cancelled = true) });
       try {
@@ -1276,6 +1398,7 @@ function registerIpc(): void {
       _e,
       args: { jobId: string; connectionId: string; tool: AiTool; need: string; investigation: SeedInvestigation; alsoSchemas?: string[] },
     ) => {
+      if (!isAiTool(args.tool)) return { ok: false as const, error: 'Unknown AI tool.' };
       let cancelled = false;
       seedJobs.set(args.jobId, { cancel: () => (cancelled = true) });
       try {
@@ -1572,6 +1695,7 @@ function registerIpc(): void {
       const source = base ? Store.load().connections.find((c) => c.id === base.sourceConnectionId) : undefined;
       if (!base || !source) return { ok: false as const, error: 'The base or the connection it came from no longer exists.' };
       const made = await baselines.createTicket({ ...args, source });
+      bindMinted(made.connection);
       return { ok: true as const, ...made };
     } catch (err) {
       return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
@@ -1595,7 +1719,7 @@ function registerIpc(): void {
   ipcMain.handle('ticket:connection', async (_e, id: string) => {
     const t = (await baselines.tickets()).find((x) => x.id === id);
     const source = t && Store.load().connections.find((c) => c.id === t.sourceConnectionId);
-    return source ? baselines.branchConnection(id, source) : null;
+    return source ? bindMinted(await baselines.branchConnection(id, source)) : null;
   });
 
   ipcMain.handle('ticket:reset', async (_e, id: string) => {
@@ -1606,7 +1730,7 @@ function registerIpc(): void {
     // Made again from the base as it is now: a rebuilt base may log in
     // with a password the branch's connection does not have yet.
     const source = t && Store.load().connections.find((c) => c.id === t.sourceConnectionId);
-    return source ? baselines.branchConnection(id, source) : null;
+    return source ? bindMinted(await baselines.branchConnection(id, source)) : null;
   });
 
   ipcMain.handle('ticket:delete', async (_e, id: string) => {
@@ -1648,13 +1772,13 @@ function registerIpc(): void {
     const source = Store.load().connections.find((c) => c.id === sourceId);
     if (!source) return null;
     const target = state.config.target;
-    if (target.kind === 'server' && source.env !== 'local') return baselines.proxyServerConnection(source, state.config.port);
+    if (target.kind === 'server' && source.env !== 'local') return bindMinted(baselines.proxyServerConnection(source, state.config.port));
     const tickets = target.kind === 'ticket' ? await baselines.tickets() : [];
     const name = target.kind === 'ticket' ? tickets.find((x) => x.id === target.id)?.name ?? 'a branch' : 'your server';
     // On a branch, an account with no password to copy uses the branch's
     // superuser, whose password its base keeps.
     const adminRef = target.kind === 'ticket' ? await baselines.adminRefFor(target.id) : undefined;
-    return baselines.proxyConnection(source, state.config.port, name, adminRef);
+    return bindMinted(baselines.proxyConnection(source, state.config.port, name, adminRef));
   });
 
   ipcMain.handle('proxy:clients', (_e, source: string) => baselines.proxyClients(source).catch(() => []));
@@ -1696,6 +1820,9 @@ function registerIpc(): void {
       },
     ) => {
       const empty = { sql: null, contextTables: [], totalTables: 0 };
+      // Before any schema is read or anything is spawned: the tool name is
+      // the program main is about to run.
+      if (!isAiTool(args.tool)) return { ok: false, message: '', ...empty, error: 'Unknown AI tool.' };
 
       // Everything below is wrapped because a handler that THROWS gives the
       // renderer a rejected promise and nothing to show: the panel's button
@@ -1789,6 +1916,9 @@ function registerIpc(): void {
         // on a real plan is worth far more than one built on the model's guess
         // at what the planner would do.
         let plan: string | undefined;
+        /// Said in the answer when the plan was refused for a reason the
+        /// user should know about, rather than quietly answered without.
+        let planNote: string | undefined;
         if ((args.mode === 'explain' || args.mode === 'faster') && args.editorText?.trim()) {
           try {
             // Placeholders are filled from the same value library the
@@ -1808,8 +1938,15 @@ function registerIpc(): void {
               op: 'explain', sql: filled.sql, params: filled.params, analyze: false,
             })) as { plan: string };
             plan = result.plan;
-          } catch {
-            // An unexplainable statement still gets a prose answer.
+          } catch (err) {
+            // An unexplainable statement still gets a prose answer. But a
+            // refusal of several statements is the engine declining to run
+            // what was sent, and an answer that does not say so reads as
+            // one built on a plan.
+            const why = err instanceof Error ? err.message : String(err);
+            if (isMultiStatementRefusal(why)) {
+              planNote = `No plan was fetched: ${why} Explain one statement at a time to get an answer built on the real plan.`;
+            }
           }
         }
 
@@ -1845,7 +1982,7 @@ function registerIpc(): void {
         });
         return {
           ok: result.ok,
-          message: result.output,
+          message: planNote && result.output ? `> ${planNote}\n\n${result.output}` : result.output,
           sql: result.ok ? extractSql(result.output) : null,
           contextTables: context.included,
           totalTables: context.totalTables,

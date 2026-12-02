@@ -47,6 +47,104 @@ export function onConnectionState(fn: StateEmit): void {
   emitState = fn;
 }
 
+/// What a host's words must never carry back out: the password in its
+/// spec, as typed and in the percent-encoded form a driver puts in a DSN.
+/// Longest first, so a form that contains another is replaced whole.
+///
+/// A password under six characters is not scrubbed: `root`, `dev` or `1234`
+/// turns up in ordinary words, table names and numbers, and replacing every
+/// one of those made the host's messages unreadable while protecting a
+/// password that short little anyway.
+const MIN_SCRUBBED = 6;
+
+function secretForms(spec: ConnectSpec | undefined): string[] {
+  const password = spec?.password;
+  if (!password || password.length < MIN_SCRUBBED) return [];
+  const forms = new Set([password, encodeURIComponent(password)]);
+  return [...forms].sort((a, b) => b.length - a.length);
+}
+
+/// Remove a connection's secret from text on its way out of the host.
+///
+/// Every message that leaves a host passes through here — reply errors, a
+/// ping's error, a run's failure, and the host's own stderr — because the
+/// drivers echo connection parameters into errors in places nobody has
+/// listed, and redacting at each call site in main missed several. Exact
+/// substrings only, which is all a driver ever echoes.
+export function scrub(text: string, spec: ConnectSpec | undefined): string {
+  let out = text;
+  for (const form of secretForms(spec)) out = out.split(form).join('••••••');
+  return out;
+}
+
+/// A reply value's `error`, scrubbed. A ping answers `{ ok: false, error }`
+/// as a VALUE rather than as a failed reply, so a scrub of failures alone
+/// would let a refused login's message straight through.
+function scrubValue(value: unknown, spec: ConnectSpec): unknown {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return value;
+  const error = (value as { error?: unknown }).error;
+  if (typeof error !== 'string') return value;
+  return { ...(value as object), error: scrub(error, spec) };
+}
+
+/// The most of one unfinished line held back waiting for its newline.
+export const MAX_PENDING = 64 * 1024;
+
+/// Split what has arrived into the lines ready to write, scrubbed, and
+/// what is held back for the next chunk.
+///
+/// Lines, not chunks: a password split across two chunks would otherwise
+/// pass through in halves. But a host that writes megabytes with no newline
+/// cannot be held in memory whole, so past MAX_PENDING the line is cut and
+/// written in part. The cut is placed so no copy of the password straddles
+/// it, and the last few characters, too few to be a whole password, are
+/// kept back in case one is still arriving.
+export function takeLines(pending: string, spec: ConnectSpec | undefined, max = MAX_PENDING): { lines: string[]; pending: string } {
+  const parts = pending.split('\n');
+  let rest = parts.pop() ?? '';
+  const lines = parts.map((line) => scrub(line, spec));
+  if (rest.length > max) {
+    const forms = secretForms(spec);
+    const longest = forms.length ? forms[0].length : 1;
+    let cut = rest.length - (longest - 1);
+    for (let moved = true; moved; ) {
+      moved = false;
+      for (const form of forms) {
+        const at = cut > 0 ? rest.lastIndexOf(form, cut - 1) : -1;
+        if (at >= 0 && at + form.length > cut) {
+          cut = at;
+          moved = true;
+        }
+      }
+    }
+    if (cut > 0) {
+      lines.push(scrub(rest.slice(0, cut), spec));
+      rest = rest.slice(cut);
+    }
+  }
+  return { lines, pending: rest };
+}
+
+/// The host's stdout and stderr, relayed line by line through `scrub`; see
+/// takeLines. The `[dbhost] fatal` stack lands here.
+function relayOutput(proc: UtilityProcess, spec: () => ConnectSpec): void {
+  const relay = (stream: NodeJS.ReadableStream | null | undefined, out: NodeJS.WriteStream) => {
+    if (!stream) return;
+    let pending = '';
+    stream.on('data', (b: Buffer) => {
+      const taken = takeLines(pending + b.toString('utf-8'), spec());
+      pending = taken.pending;
+      for (const line of taken.lines) out.write(`${line}\n`);
+    });
+    stream.on('end', () => {
+      if (pending) out.write(`${scrub(pending, spec())}\n`);
+      pending = '';
+    });
+  };
+  relay(proc.stdout, process.stdout);
+  relay(proc.stderr, process.stderr);
+}
+
 function hostEntry(): string {
   // dist/main/dbSupervisor.js -> dist/dbhost/index.js
   return path.join(__dirname, '..', 'dbhost', 'index.js');
@@ -67,19 +165,23 @@ async function doOpen(connectionId: string, spec: ConnectSpec): Promise<unknown>
   await closeConnection(connectionId, { reopening: true });
   applyChosenSchema(connectionId, spec);
 
-  const proc = utilityProcess.fork(hostEntry(), [], { serviceName: `overdb-${connectionId}` });
+  const proc = utilityProcess.fork(hostEntry(), [], { serviceName: `overdb-${connectionId}`, stdio: 'pipe' });
   const host: Host = { proc, pending: new Map(), spec, cancelTimers: new Map() };
   hosts.set(connectionId, host);
+  relayOutput(proc, () => host.spec);
 
   proc.on('message', (msg: HostResponse) => {
     if (msg.kind === 'reply') {
       const waiter = host.pending.get(msg.id);
       host.pending.delete(msg.id);
       if (!waiter) return;
-      if (msg.ok) waiter.resolve(msg.value);
-      else waiter.reject(new Error(msg.error));
+      if (msg.ok) waiter.resolve(scrubValue(msg.value, host.spec));
+      else waiter.reject(new Error(scrub(msg.error, host.spec)));
       return;
     }
+    // A statement's failure is relayed straight to the window, and a
+    // driver's message for it can quote the connection string.
+    if (msg.kind === 'failed') msg = { ...msg, message: scrub(msg.message, host.spec) };
     // A run's terminal event is what proves a cancel actually landed — the
     // engine accepting the signal only means it was sent. Disarm that run's
     // backstop timer here rather than trusting the signal.
@@ -155,7 +257,8 @@ export function probe(
   timeoutMs = 20_000,
 ): Promise<{ ok: boolean; serverVersion?: string; variant?: string; error?: string }> {
   return new Promise((resolve) => {
-    const proc = utilityProcess.fork(hostEntry(), [], { serviceName: 'overdb-probe' });
+    const proc = utilityProcess.fork(hostEntry(), [], { serviceName: 'overdb-probe', stdio: 'pipe' });
+    relayOutput(proc, () => spec);
     const id = randomUUID();
     let settled = false;
 
@@ -180,13 +283,13 @@ export function probe(
 
     proc.on('message', (msg: HostResponse) => {
       if (msg.kind !== 'reply' || msg.id !== id) return;
-      if (!msg.ok) return finish({ ok: false, error: msg.error });
+      if (!msg.ok) return finish({ ok: false, error: scrub(msg.error, spec) });
       const ping = msg.value as { ok?: boolean; serverVersion?: string; variant?: string; error?: string };
       finish({
         ok: !!ping?.ok,
         serverVersion: ping?.serverVersion,
         variant: ping?.variant,
-        error: ping?.error,
+        error: ping?.error === undefined ? undefined : scrub(ping.error, spec),
       });
     });
     // A driver that dies rather than rejecting (a segfault in a native

@@ -28,11 +28,18 @@
 
 import mysql from 'mysql2/promise';
 import type { Upstream } from './proxy';
+import type { ConnectSpec } from '../db/adapter';
+import { tlsOptions, type TlsOptions } from '../db/tls';
 
 /// A login to make. Held only for the length of one warming.
 export interface Account {
   user: string;
   password: string;
+  /// The TLS settings of the connection this account belongs to, so the
+  /// warming login is encrypted — and verified — exactly as the connection
+  /// itself would be. Absent means none were given, and then only a
+  /// loopback upstream is warmed at all; see primerLoginOptions.
+  tls?: Pick<ConnectSpec, 'ssl' | 'sslRootCert' | 'sslCert' | 'sslKey' | 'tlsServerName' | 'awsCaBundle'>;
 }
 
 export interface PrimerDeps {
@@ -135,17 +142,63 @@ export class AuthPrimer {
   }
 }
 
-/// The real login: mysql2, which asks for the server's key itself over a
-/// plain connection, so the full authentication goes through and the
-/// server remembers the account.
-export async function mysqlLogin(to: Upstream, account: Account): Promise<void> {
-  const conn = await mysql.createConnection({
+/// 127.0.0.0/8, ::1 and localhost: the branch copies overdb runs itself.
+export function isLoopback(host: string): boolean {
+  const h = host.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || /^(?:::ffff:)?127\.\d+\.\d+\.\d+$/.test(h);
+}
+
+/// The TLS settings a warming at `to` uses: the connection's own when `to`
+/// is the real server the proxy forwards to, none when it is a branch copy.
+///
+/// A branch is a MySQL overdb started on this machine, with no certificate
+/// or a self-signed one, and the connection's verify-full (or its RDS CA,
+/// or its tlsServerName) would fail every warming there. The real server is
+/// told apart by being the proxy's configured server rather than by its
+/// address: a real server through an SSH tunnel is on loopback too, and
+/// still gets its TLS. Anything that is neither, an address that is not on
+/// this machine, keeps the TLS, so a password never goes out in the clear
+/// because of a guess here.
+export function warmingTls(to: Upstream, server: Upstream, tls: Account['tls']): Account['tls'] | undefined {
+  const real = to.host === server.host && to.port === server.port;
+  return real || !isLoopback(to.host) ? tls : undefined;
+}
+
+/// How the warming login connects, or a throw saying why it will not.
+///
+/// The login sends a stored password. Over a plain socket to anything but
+/// this machine that password crosses the network in a form an observer can
+/// replay against the RSA exchange, or read outright — so a remote upstream
+/// is warmed over the connection's own TLS settings, built by the same code
+/// the adapter uses, or not warmed. A service's own login still works
+/// without the warming; it is only slower to get its first one through.
+export function primerLoginOptions(
+  to: Upstream,
+  account: Account,
+): { host: string; port: number; user: string; password: string; connectTimeout: number; ssl?: TlsOptions } {
+  const ssl = account.tls
+    ? tlsOptions({ engine: 'mysql', host: to.host, port: to.port, readOnly: true, statementTimeoutMs: null, ...account.tls })
+    : undefined;
+  if (!ssl && !isLoopback(to.host)) {
+    throw new Error(
+      `not warming ${to.host}:${to.port} — it is not on this machine and the connection has TLS off, so the login would send the password unencrypted`,
+    );
+  }
+  return {
     host: to.host,
     port: to.port,
     user: account.user,
     password: account.password,
     connectTimeout: 5_000,
-  });
+    ...(ssl ? { ssl } : {}),
+  };
+}
+
+/// The real login: mysql2, which asks for the server's key itself when the
+/// connection is not encrypted, so the full authentication goes through and
+/// the server remembers the account.
+export async function mysqlLogin(to: Upstream, account: Account): Promise<void> {
+  const conn = await mysql.createConnection(primerLoginOptions(to, account) as mysql.ConnectionOptions);
   // An error after the login — a server going away — is not this one's to report.
   conn.on('error', () => undefined);
   await conn.end().catch(() => conn.destroy());

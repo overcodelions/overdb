@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { AuthPrimer, scrub, type Account } from './authPrimer';
+import { AuthPrimer, isLoopback, primerLoginOptions, scrub, warmingTls, type Account } from './authPrimer';
 import type { Upstream } from './proxy';
 
 const SECRET = 'hunter2-s3cret';
@@ -151,5 +151,63 @@ describe('auth primer', () => {
 describe('scrub', () => {
   it('takes every password out of a message', () => {
     expect(scrub(`a ${SECRET} b ${SECRET} c ${ADMIN}`, [{ user: 'x', password: SECRET }, { user: 'root', password: ADMIN }])).toBe('a … b … c …');
+  });
+});
+
+describe('primerLoginOptions', () => {
+  const remote: Upstream = { host: 'acme-db.example.com', port: 3306 };
+
+  it('warms a branch copy on this machine without TLS', () => {
+    expect(primerLoginOptions(copy, { user: 'app', password: SECRET }).ssl).toBeUndefined();
+    expect(isLoopback('localhost')).toBe(true);
+    expect(isLoopback('::1')).toBe(true);
+    expect(isLoopback('127.0.0.2')).toBe(true);
+    expect(isLoopback('127.example.com')).toBe(false);
+  });
+
+  it('refuses to send a stored password to a remote server in the clear', () => {
+    expect(() => primerLoginOptions(remote, { user: 'app', password: SECRET })).toThrow(/not warming acme-db\.example\.com/);
+    expect(() => primerLoginOptions(remote, { user: 'app', password: SECRET, tls: { ssl: 'disable' } })).toThrow(/TLS off/);
+  });
+
+  it("uses the connection's own TLS settings, verified as the adapter would", () => {
+    const o = primerLoginOptions(remote, { user: 'app', password: SECRET, tls: { ssl: 'verify-full' } });
+    expect(o.ssl).toMatchObject({ rejectUnauthorized: true, verifyIdentity: true, servername: 'acme-db.example.com' });
+  });
+
+  it('never puts the password in the refusal', () => {
+    const err = (() => {
+      try {
+        primerLoginOptions(remote, { user: 'app', password: SECRET });
+      } catch (e) {
+        return e as Error;
+      }
+    })();
+    expect(err?.message).not.toContain(SECRET);
+  });
+});
+
+describe('warmingTls', () => {
+  const tls: Account['tls'] = { ssl: 'verify-full', tlsServerName: 'acme-db.example.com' };
+  const server: Upstream = { host: 'acme-db.example.com', port: 3306 };
+
+  it("gives the real server the connection's TLS", () => {
+    expect(warmingTls(server, server, tls)).toBe(tls);
+  });
+
+  it('gives a branch copy on this machine none, so its warming is not failed by verify-full', () => {
+    const branch: Upstream = { host: '127.0.0.1', port: 41234 };
+    expect(warmingTls(branch, server, tls)).toBeUndefined();
+    // And the login then goes through over loopback, as it did before.
+    expect(primerLoginOptions(branch, { user: 'app', password: SECRET, tls: warmingTls(branch, server, tls) }).ssl).toBeUndefined();
+  });
+
+  it('keeps TLS for a real server reached through a tunnel on loopback', () => {
+    const tunnelled: Upstream = { host: '127.0.0.1', port: 13306 };
+    expect(warmingTls(tunnelled, tunnelled, tls)).toBe(tls);
+  });
+
+  it('keeps TLS for any address not on this machine', () => {
+    expect(warmingTls({ host: 'acme-other.example.com', port: 3306 }, server, tls)).toBe(tls);
   });
 });

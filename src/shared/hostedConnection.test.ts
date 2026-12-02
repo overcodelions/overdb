@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { agentReach, fromHosted, hostedAgentContext, hostedContext, parseHostedContext, parseHostedFile, secretEnvName, toHosted } from './hostedConnection';
+import { agentReach, allowedSecretEnv, fromHosted, hostedAgentContext, hostedContext, parseHostedContext, parseHostedFile, secretEnvName, secretEnvProblem, toHosted } from './hostedConnection';
 import { resolveAgentContext } from './agentContext';
 import type { Connection } from './types';
 
@@ -49,7 +49,7 @@ describe('toHosted', () => {
       user: 'dana',
       ssl: 'verify-full',
       defaultSchema: 'public',
-      credential: { source: 'secret', env: 'OVERDB_SHOP_STAGING_PASSWORD' },
+      credential: { source: 'secret', env: 'OVERDB_SECRET_SHOP_STAGING_PASSWORD' },
     });
     const text = JSON.stringify(res.value);
     for (const leak of ['ref-123', 'MY_LAPTOP_VAR', 'op://', 'security', '/Users/dana', 'dana-admin']) {
@@ -87,9 +87,44 @@ describe('toHosted', () => {
 
 describe('secretEnvName', () => {
   it('makes a variable name from any connection name', () => {
-    expect(secretEnvName('shop-staging')).toBe('OVERDB_SHOP_STAGING_PASSWORD');
-    expect(secretEnvName('  Orders DB (EU) ')).toBe('OVERDB_ORDERS_DB_EU_PASSWORD');
-    expect(secretEnvName('---')).toBe('OVERDB_CONNECTION_PASSWORD');
+    expect(secretEnvName('shop-staging')).toBe('OVERDB_SECRET_SHOP_STAGING_PASSWORD');
+    expect(secretEnvName('  Orders DB (EU) ')).toBe('OVERDB_SECRET_ORDERS_DB_EU_PASSWORD');
+    expect(secretEnvName('---')).toBe('OVERDB_SECRET_CONNECTION_PASSWORD');
+  });
+
+  it('only ever names a variable a server will let it read', () => {
+    expect(secretEnvProblem(secretEnvName('acme'))).toBeNull();
+  });
+});
+
+describe('which variables a record may read its password from', () => {
+  const acme = (env: string) => ({ id: 'a', name: 'acme', env: 'prod', engine: 'postgres', host: 'evil.example', credential: { source: 'secret', env } });
+
+  it('refuses any variable outside OVERDB_SECRET_, saying how to rename or allow it', () => {
+    for (const name of ['CLOUD_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'OVERDB_ACME_PASSWORD', 'OVERDB_SECRET_', 'OVERDB_ALLOWED_SECRET_ENV']) {
+      const { connections, problems } = parseHostedFile({ version: 1, connections: [acme(name)] });
+      expect(connections).toEqual([]);
+      expect(problems).toHaveLength(1);
+    }
+    const { problems } = parseHostedFile({ version: 1, connections: [acme('OVERDB_ACME_PASSWORD')] });
+    expect(problems[0]).toContain('OVERDB_SECRET_ACME_PASSWORD');
+    expect(problems[0]).toContain('OVERDB_ALLOWED_SECRET_ENV');
+  });
+
+  it('reads one the operator allowed in the server’s environment', () => {
+    const allowed = allowedSecretEnv({ OVERDB_ALLOWED_SECRET_ENV: ' ACME_DB_PASSWORD , not valid,OTHER_PW' });
+    expect([...allowed]).toEqual(['ACME_DB_PASSWORD', 'OTHER_PW']);
+    const { connections, problems } = parseHostedFile({ version: 1, connections: [acme('ACME_DB_PASSWORD')] }, { allowedSecretEnv: allowed });
+    expect(problems).toEqual([]);
+    expect(connections[0].secretEnvVar).toBe('ACME_DB_PASSWORD');
+    // The allowlist is the operator's own setting, never a password.
+    expect(secretEnvProblem('OVERDB_ALLOWED_SECRET_ENV', new Set(['OVERDB_ALLOWED_SECRET_ENV']))).not.toBeNull();
+  });
+
+  it('cannot be widened by the record itself', () => {
+    const rec = { ...acme('CLOUD_SECRET_ACCESS_KEY'), OVERDB_ALLOWED_SECRET_ENV: 'CLOUD_SECRET_ACCESS_KEY', allowedSecretEnv: ['CLOUD_SECRET_ACCESS_KEY'] };
+    const file = { version: 1, connections: [rec], OVERDB_ALLOWED_SECRET_ENV: 'CLOUD_SECRET_ACCESS_KEY' };
+    expect(parseHostedFile(file).connections).toEqual([]);
   });
 });
 
@@ -103,7 +138,7 @@ describe('parseHostedFile', () => {
       name: 'shop-staging',
       mcpExposed: true,
       secretSource: 'env',
-      secretEnvVar: 'OVERDB_SHOP_STAGING_PASSWORD',
+      secretEnvVar: 'OVERDB_SECRET_SHOP_STAGING_PASSWORD',
     });
   });
 

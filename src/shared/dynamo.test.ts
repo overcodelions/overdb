@@ -16,6 +16,8 @@ import {
   equalityAttributes,
   parseTarget,
   statementKind,
+  hasComment,
+  scanPartiql,
   type DynamoTableShape,
 } from './dynamo';
 
@@ -549,5 +551,31 @@ describe('buildItemUpdate', () => {
     expect(out.preview).toBe(
       "UPDATE \"orders\" SET \"note\" = 'urgent' WHERE \"customer_id\" = 'c-1' AND \"created_at\" = '2024-01-01'",
     );
+  });
+});
+
+describe('reading PartiQL comments left to right', () => {
+  it('does not let a comment opener inside a block comment hide a write', () => {
+    // Stripping `--` first ate `--*/UPDATE …` as a line comment, then the
+    // block-comment pass joined the rest, and this read as a SELECT.
+    const disguised = `/*--*/UPDATE "t" SET a = '\n*/ select' WHERE pk = 'k'`;
+    expect(statementKind(disguised)).toBe('update');
+    expect(hasComment(disguised)).toBe(true);
+  });
+
+  it('treats comment openers inside strings and quoted names as text', () => {
+    const sql = `SELECT * FROM "a--b" WHERE x = '/* not */' AND y = '-- nor this'`;
+    expect(hasComment(sql)).toBe(false);
+    expect(scanPartiql(sql).code).toBe(sql);
+    expect(parseTarget(sql).table).toBe('a--b');
+  });
+
+  it('still reads past a real leading comment', () => {
+    expect(statementKind('-- banner\nselect * from "t"')).toBe('select');
+    expect(statementKind('/* banner */ delete from "t" where pk = 1')).toBe('delete');
+  });
+
+  it('handles a doubled quote inside a string', () => {
+    expect(hasComment(`SELECT * FROM "t" WHERE a = 'it''s -- fine'`)).toBe(false);
   });
 });

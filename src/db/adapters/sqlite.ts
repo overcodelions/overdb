@@ -34,6 +34,7 @@ import type {
 import type { Cell, CellKind, ColumnMeta } from '../../shared/types';
 import { emptyHealth, type HealthScope, type HealthSnapshot } from '../../shared/health';
 import type { Variant } from '../../shared/engines';
+import { singleStatement } from '../../shared/sqlGuard';
 import type { SlowQuerySupport, StatementStat } from '../../shared/slowQueries';
 
 /// SQLite's declared types are free text (`VARCHAR(80)`, `INT8`), so we
@@ -179,7 +180,12 @@ export class SqliteAdapter implements DbAdapter {
     _analyze: boolean,
     params?: unknown[],
   ): Promise<{ format: 'json' | 'text'; plan: string }> {
-    const stmt = this.require().prepare(`explain query plan ${sql}`);
+    // EXPLAIN QUERY PLAN never runs its statement, and prepare() compiles
+    // only the first one — but quietly dropping the rest would show the plan
+    // of something other than what was asked about. Same refusal as the
+    // server engines.
+    const statement = singleStatement(sql, 'sqlite');
+    const stmt = this.require().prepare(`explain query plan ${statement}`);
     const rows = stmt.all(...((params ?? []) as never[])) as Array<Record<string, unknown>>;
     return { format: 'text', plan: rows.map((r) => String(r.detail ?? '')).join('\n') };
   }

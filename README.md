@@ -137,11 +137,13 @@ Same seven tools, same read-only rules (the code is shared), plain Node 22.12+, 
     "credential": { "source": "aws-iam" } },
   { "id": "c2", "name": "orders-prod", "env": "prod", "engine": "mysql",
     "host": "orders.internal", "database": "orders", "user": "agents_ro",
-    "credential": { "source": "secret", "env": "OVERDB_ORDERS_PROD_PASSWORD" } }
+    "credential": { "source": "secret", "env": "OVERDB_SECRET_ORDERS_PROD_PASSWORD" } }
 ] }
 ```
 
-`aws-iam` signs an RDS or Redshift token with the server's own AWS role; `secret` reads the named environment variable, set on this process by whoever runs it; `none` is for DynamoDB, which uses the role directly. Saved credential commands, 1Password paths, SSH tunnels and certificate paths have no hosted form, on purpose — on a shared server a saved command would run as the server. A bad entry is skipped and logged; the rest are served. The file is re-read on every call.
+`aws-iam` signs an RDS or Redshift token with the server's own AWS role; `secret` reads the named environment variable, set on this process by whoever runs it — only a name starting `OVERDB_SECRET_`, or one the operator lists in `OVERDB_ALLOWED_SECRET_ENV`, so a published record cannot point a server's other variables at a host of its choosing; `none` is for DynamoDB, which uses the role directly. Saved credential commands, 1Password paths, SSH tunnels and certificate paths have no hosted form, on purpose — on a shared server a saved command would run as the server. A bad entry is skipped and logged; the rest are served. The file is re-read on every call.
+
+**Upgrading:** records written for earlier versions often name a variable like `OVERDB_ORDERS_PROD_PASSWORD`, and those records now fail to load with a message naming the variable. Rename the variable to start with `OVERDB_SECRET_` (`OVERDB_SECRET_ORDERS_PROD_PASSWORD`) in both the server's environment and the record, or leave both as they are and list the old name in `OVERDB_ALLOWED_SECRET_ENV` on the server (comma-separated).
 
 Give it a database user made for agents, read-only by grant as well as by session, rather than a person's login.
 

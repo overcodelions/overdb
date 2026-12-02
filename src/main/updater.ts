@@ -10,12 +10,29 @@
 // macOS note: Squirrel.Mac refuses an unsigned update, so this only works on
 // the signed, notarized builds release.yml makes. That is also why the mac
 // target keeps a zip next to the dmg — the zip is what Squirrel installs.
+//
+// Windows and Linux only announce. Nothing on those platforms checks who
+// built an update: the NSIS installer is unsigned and package.json sets no
+// `publisherName`, so electron-updater has no signature to verify it
+// against, and an AppImage carries no signature at all. Installing one
+// automatically would mean running whatever the feed pointed at, with only
+// a sha512 from the same feed to vouch for it. So there the user is told a
+// version exists and sent to its release page to download it themselves.
+// Signing the Windows builds and setting `win.publisherName` is what lets
+// Windows go back to downloading in the background; Linux needs a signed
+// format before it can.
 
 import { app, BrowserWindow } from 'electron';
 import { autoUpdater } from 'electron-updater';
 import type { MainToRendererEvent } from '../shared/types';
 
 let wired = false;
+
+/// Whether this platform downloads and installs on its own. Only macOS,
+/// where Squirrel.Mac checks the code signature of what it installs.
+function installsUpdates(): boolean {
+  return process.platform === 'darwin';
+}
 
 /// Nightly builds stamp their version as x.y.z-nightly.<date>.<sha>; every
 /// tagged release is plain x.y.z.
@@ -36,8 +53,9 @@ export function initAutoUpdater(getWindow: () => BrowserWindow | null): void {
   // electron-updater go looking for a `nightly` channel that does not exist.
   if (isNightlyBuild()) return;
 
-  autoUpdater.autoDownload = true;
-  autoUpdater.autoInstallOnAppQuit = true;
+  const installs = installsUpdates();
+  autoUpdater.autoDownload = installs;
+  autoUpdater.autoInstallOnAppQuit = installs;
   // Stable follows tagged releases only. The nightly prerelease must never
   // be offered, and nothing should ever install an older version. The
   // `channel` setter is left alone on purpose: it flips allowDowngrade on
@@ -69,7 +87,7 @@ export function initAutoUpdater(getWindow: () => BrowserWindow | null): void {
     console.error('[updater] update failed', err);
   });
 
-  wired = true;
+  wired = installs;
 
   // Shortly after launch so it does not compete with the window opening,
   // then every six hours for a window that stays open for days.
@@ -77,7 +95,9 @@ export function initAutoUpdater(getWindow: () => BrowserWindow | null): void {
   setInterval(check, 6 * 60 * 60 * 1000);
 }
 
-/// Install a downloaded update now instead of at the next quit.
+/// Install a downloaded update now instead of at the next quit. A no-op
+/// where nothing is downloaded — on Windows and Linux the renderer asking is
+/// not a reason to start.
 export function quitAndInstall(): void {
   if (!wired) return;
   autoUpdater.quitAndInstall();

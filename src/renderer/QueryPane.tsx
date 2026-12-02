@@ -1937,6 +1937,7 @@ export function QueryPane(): JSX.Element {
             onFilter={(filter, column) => void filterBy(active, filter, column, conn.engine)}
             canEdit={canEdit}
             onEditCell={editCell}
+            engine={conn.engine}
           />
         )}
       </div>

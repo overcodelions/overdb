@@ -199,6 +199,30 @@ describe('queryRefusal', () => {
   it('names the connection nothing was sent to', () => {
     expect(queryRefusal('truncate orders', SHOP_LOCAL)).toContain('Nothing was sent to shop-local');
   });
+
+  it('refuses a SELECT whose effect a read-only session does not stop', () => {
+    for (const sql of [
+      'select pg_terminate_backend(pid) from pg_stat_activity',
+      "select dblink_exec('host=acme', 'drop table orders')",
+      "select set_config('statement_timeout', '0', false)",
+      "select nextval('orders_id_seq')",
+      'select pg_advisory_lock(42)',
+      "select pg_read_file('/etc/passwd')",
+    ]) {
+      expect(queryRefusal(sql, SHOP_LOCAL)).toContain('Nothing was sent to shop-local');
+    }
+    const mysqlConn = { ...SHOP_LOCAL, engine: 'mysql' as const };
+    expect(queryRefusal("select * from orders into outfile '/tmp/acme.csv'", mysqlConn)).toMatch(/writes a file/);
+    expect(queryRefusal('select sleep(600)', mysqlConn)).not.toBeNull();
+  });
+
+  it('refuses a batch hidden behind a $ in an identifier', () => {
+    expect(queryRefusal('select 1 as a$b$; drop table t; select $b$ $b$', SHOP_LOCAL)).toBe('Send one statement at a time.');
+  });
+
+  it('does not refuse a function name that is only mentioned', () => {
+    expect(queryRefusal("select 'pg_terminate_backend(1)' as note -- nextval()", SHOP_LOCAL)).toBeNull();
+  });
 });
 
 describe('the query log', () => {

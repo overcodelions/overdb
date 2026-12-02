@@ -8,18 +8,17 @@
   <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
   <true/>
 
-  <!-- overdb spawns processes it did not ship: the user's `claude` / `codex` /
-       `gemini` CLI (src/main/ai.ts), `ssh` for tunnels (src/main/tunnel.ts),
-       and credential-import commands (src/main/credentialImport/command.ts).
-       Inheriting the user's PATH so /opt/homebrew/bin/claude resolves the way
-       it does in their shell needs the dyld environment entitlement, and
-       running a binary Apple did not sign for us needs library validation
-       off. Neither widens what the app itself may do: every spawn is argv-in,
-       no shell (noShellExec.test.ts asserts it). -->
-  <key>com.apple.security.cs.allow-dyld-environment-variables</key>
-  <true/>
-  <key>com.apple.security.cs.disable-library-validation</key>
-  <true/>
+  <!-- No library-validation or dyld-environment exceptions. Both govern
+       what may load into Overdb's own process, not what it may run: the
+       `claude` / `codex` / `gemini` CLIs (src/main/ai.ts), `ssh` for tunnels
+       (src/main/tunnel.ts) and credential-import commands
+       (src/main/credentialImport/command.ts) are separate executables with
+       their own signatures, and finding them on the user's PATH is an
+       ordinary environment variable, not a DYLD_* one. Overdb ships no
+       native modules of its own, so there is nothing unsigned for library
+       validation to refuse. Leaving both on would let an injected dylib or
+       a DYLD_INSERT_LIBRARIES in the environment run inside a process that
+       holds decrypted database credentials. -->
 
   <!-- Database servers, AWS endpoints and SSH hosts. -->
   <key>com.apple.security.network.client</key>

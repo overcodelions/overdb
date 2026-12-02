@@ -41,7 +41,16 @@ describe('SqliteAdapter streaming', () => {
 
     await expect(handle.close()).resolves.toBeUndefined();
 
-    const literal = formatRows(handle.columns, [third.rows[0]], 'insert');
+    const literal = formatRows(handle.columns, [third.rows[0]], 'insert', { engine: 'sqlite' });
     expect(literal).toMatch(/X'[0-9a-f]+'/);
+  });
+});
+
+describe('SqliteAdapter explain', () => {
+  it('explains one statement and refuses a batch', async () => {
+    const adapter = new SqliteAdapter();
+    await adapter.connect({ engine: 'sqlite', file: ':memory:', readOnly: false, statementTimeoutMs: null });
+    await expect(adapter.explain('select 1;', false)).resolves.toMatchObject({ format: 'text' });
+    await expect(adapter.explain('select 1; select 2', false)).rejects.toThrow(/2 statements/);
   });
 });

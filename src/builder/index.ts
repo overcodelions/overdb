@@ -17,6 +17,7 @@ import { tableKey, type TableRef } from '../shared/baseline';
 import type { ConnectSpec } from '../db/adapter';
 import { tlsOptions } from '../db/tls';
 import { buildPostgres, type PgBuildRequest } from './pg';
+import { mysqlReadOnly } from './readOnly';
 
 export interface Endpoint {
   host?: string;
@@ -41,9 +42,11 @@ export type BuilderRequest = ({ op: 'buildPostgres' } & PgBuildRequest) | {
   /// copy of it gets the same password, so the same connection settings
   /// reach a ticket copy.
   login: { user: string; password: string } | null;
-  /// The copy's own root password, set last: until then the build alone
-  /// uses root, and after it nothing on this machine reaches the copy — or
-  /// the account hashes it keeps for your services — without a password.
+  /// The copy's own root password. The instance was made with it (see
+  /// initialize in src/main/instances.ts), so the target endpoint signs in
+  /// with it; it is set once more on every root account last, after the
+  /// accounts step, so nothing on this machine reaches the copy — or the
+  /// account hashes it keeps for your services — without it.
   admin: string;
 };
 
@@ -153,6 +156,9 @@ async function build(req: BuilderRequest, progress: (p: BuildProgress) => void):
   const target = targetRaw.promise();
 
   try {
+    // Your server's side is read-only by the server's own rule, before
+    // anything is read from it. The copy's side is not: it is written.
+    await mysqlReadOnly(source);
     // One clock for both sides, so a TIMESTAMP reads and writes the same.
     await source.query("SET SESSION time_zone = '+00:00'");
     await target.query("SET SESSION time_zone = '+00:00'");
