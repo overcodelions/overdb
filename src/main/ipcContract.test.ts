@@ -41,6 +41,18 @@ function ipcHandleChannels(): Set<string> {
   return channels;
 }
 
+/// The preload's runtime allowlist, read from its source: a sandboxed
+/// preload cannot import the map, so it keeps its own copy, and this is
+/// what holds the two together.
+function preloadChannels(): string[] {
+  const src = fs.readFileSync(path.join(REPO_ROOT, 'src', 'preload', 'index.ts'), 'utf-8');
+  const start = src.indexOf('const CHANNELS');
+  if (start < 0) throw new Error('CHANNELS allowlist not found in the preload');
+  const open = src.indexOf('Object.freeze([', start);
+  const list = src.slice(open, src.indexOf(']', open) + 1);
+  return [...list.matchAll(/['"]([^'"]+)['"]/g)].map((m) => m[1]);
+}
+
 describe('IPC contract', () => {
   it('every IPCInvokeMap key has a matching ipcMain.handle registration', () => {
     const keys = ipcInvokeMapKeys();
@@ -76,6 +88,38 @@ describe('IPC contract', () => {
       duplicated,
       `These IPC channels are registered more than once, which crashes startup:\n  - ${duplicated.join('\n  - ')}`,
     ).toEqual([]);
+  });
+
+  it('the preload allows exactly the IPCInvokeMap channels', () => {
+    // Too few and a feature's calls are refused at runtime with no type
+    // error; too many and the allowlist lets through a channel the map
+    // never promised.
+    const keys = ipcInvokeMapKeys();
+    const allowed = preloadChannels();
+    expect(allowed.length, 'a channel is listed twice in the preload').toBe(new Set(allowed).size);
+    expect([...allowed].sort()).toEqual([...keys].sort());
+  });
+
+  it('the preload refuses any channel not on its list, and freezes the list', () => {
+    const src = fs.readFileSync(path.join(REPO_ROOT, 'src', 'preload', 'index.ts'), 'utf-8');
+    expect(src).toMatch(/const CHANNELS: readonly string\[\] = Object\.freeze\(\[/);
+    const invoke = src.slice(src.indexOf('invoke<'), src.indexOf('onMainEvent'));
+    // The check comes before the one call that reaches main.
+    expect(invoke.indexOf('!CHANNELS.includes(channel)')).toBeGreaterThan(-1);
+    expect(invoke.indexOf('!CHANNELS.includes(channel)')).toBeLessThan(invoke.indexOf('ipcRenderer.invoke('));
+    expect(src.match(/ipcRenderer\.invoke\(/g)).toHaveLength(1);
+  });
+
+  it('main checks the sender before registering any handler', () => {
+    const src = fs.readFileSync(path.join(REPO_ROOT, 'src', 'main', 'index.ts'), 'utf-8');
+    const body = src.slice(src.indexOf('function registerIpc(): void {'));
+    const guard = body.indexOf('guardIpcSenders();');
+    expect(guard).toBeGreaterThan(-1);
+    expect(guard).toBeLessThan(body.indexOf('ipcMain.handle('));
+    // Nothing registers outside registerIpc, where the guard would not
+    // yet be installed.
+    const before = src.slice(0, src.indexOf('function registerIpc(): void {'));
+    expect(before.match(/ipcMain\.handle\(\s*['"]/g) ?? []).toEqual([]);
   });
 
   it('finds a non-trivial number of channels (sanity check on the parser)', () => {

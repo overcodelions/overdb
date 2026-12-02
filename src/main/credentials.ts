@@ -10,7 +10,7 @@
 
 import type { Connection, SecretSource } from '../shared/types';
 import type { ConnectSpec } from '../db/adapter';
-import { getSecret } from './secrets';
+import { getSecret, secretIsForElsewhere } from './secrets';
 import { readOpSecret } from './credentialImport/onePassword';
 import { runSecretCommand } from './credentialImport/command';
 import { readEnvFileVar } from './credentialImport/envFile';
@@ -55,6 +55,30 @@ export async function resolveWithTunnel(
   return spec;
 }
 
+/// What a stored password is FOR: the server, the account, and the route
+/// to it. A password saved for one endpoint is never sent to another — see
+/// src/main/secrets.ts.
+///
+/// The database is left out on purpose: a password belongs to an account
+/// on a server, and moving between databases on the same server should not
+/// cost you retyping it. The tunnel is in, because `localhost` behind one
+/// bastion is a different machine from `localhost` behind another.
+export function secretEndpoint(conn: Connection): string {
+  const tunnel = conn.tunnel?.target?.trim()
+    ? [conn.tunnel.target.trim(), conn.tunnel.port ?? null, conn.tunnel.remoteHost?.trim() || null, conn.tunnel.remotePort ?? null]
+    : null;
+  return JSON.stringify([
+    conn.engine,
+    (conn.host ?? '').trim().toLowerCase(),
+    Number(conn.port ?? defaultPort(conn)),
+    conn.user ?? '',
+    tunnel,
+  ]);
+}
+
+export const STORED_FOR_ELSEWHERE =
+  'The saved password was saved for a different server, port, user or tunnel, so it is not sent to this one. Type the password again to use it here.';
+
 export interface ResolvedCredential {
   password?: string;
   /// Only ever set by a source that ISSUES an identity rather than
@@ -68,8 +92,15 @@ async function resolveCredential(conn: Connection): Promise<ResolvedCredential> 
   switch (source) {
     case 'none':
       return {};
-    case 'stored':
-      return { password: conn.secretRef ? getSecret(conn.secretRef) : undefined };
+    case 'stored': {
+      if (!conn.secretRef) return {};
+      const endpoint = secretEndpoint(conn);
+      // Refused rather than sent without a password: a bare "authentication
+      // failed" from the new server would read as a wrong password, when
+      // the truth is that overdb would not hand this one to it.
+      if (secretIsForElsewhere(conn.secretRef, endpoint)) throw new Error(STORED_FOR_ELSEWHERE);
+      return { password: getSecret(conn.secretRef, endpoint) };
+    }
     case 'env': {
       const fromProcess = conn.secretEnvVar ? process.env[conn.secretEnvVar] : undefined;
       if (fromProcess) return { password: fromProcess };

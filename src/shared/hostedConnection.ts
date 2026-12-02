@@ -3,7 +3,8 @@
 //
 // It carries where the database is and how to sign in, never a secret.
 // The credential is a reference the SERVER resolves: its own AWS role
-// (IAM auth), or the name of an environment variable an admin sets there.
+// (IAM auth), or the name of an environment variable an admin sets there —
+// one starting OVERDB_SECRET_, or one the server's operator has allowed.
 // Everything that only means something on the laptop it was made on —
 // the keychain entry, a 1Password path, a credential command, an SSH
 // tunnel, certificate paths, an AWS profile — is not carried, because on a
@@ -29,6 +30,34 @@ const HOSTED_ENGINES: readonly HostedEngine[] = ['postgres', 'mysql', 'dynamodb'
 const ENV_KINDS: readonly EnvKind[] = ['local', 'dev', 'sandbox', 'staging', 'prod', 'other'];
 const SSL_MODES: readonly SslMode[] = ['disable', 'require', 'verify-ca', 'verify-full'];
 const ENV_VAR_RE = /^[A-Z_][A-Z0-9_]*$/;
+
+/// The only variables a record may name as its password, unless the
+/// operator allows more. A record comes from whoever in the org published
+/// it, and the server sends the variable's value to the host the same
+/// record names — so an open choice would let any member read the server's
+/// own AWS keys or tokens by pointing a connection at a host of theirs.
+export const SECRET_ENV_PREFIX = 'OVERDB_SECRET_';
+/// Comma-separated extra names the operator allows, set on the server's
+/// process. Read from the environment only; no record can set it.
+export const ALLOWED_SECRET_ENV = 'OVERDB_ALLOWED_SECRET_ENV';
+
+/// The extra names the operator allows, from the server's environment.
+export function allowedSecretEnv(env: Record<string, string | undefined>): Set<string> {
+  return new Set(
+    (env[ALLOWED_SECRET_ENV] ?? '')
+      .split(',')
+      .map((x) => x.trim())
+      .filter((x) => ENV_VAR_RE.test(x)),
+  );
+}
+
+/// Why a record may not read this variable, or null when it may.
+export function secretEnvProblem(name: string, allowed: ReadonlySet<string> = new Set()): string | null {
+  if (!ENV_VAR_RE.test(name)) return `${name} is not an environment variable name`;
+  if (name === ALLOWED_SECRET_ENV) return `${name} is overdb's own setting, not a password`;
+  if ((name.startsWith(SECRET_ENV_PREFIX) && name.length > SECRET_ENV_PREFIX.length) || allowed.has(name)) return null;
+  return `${name} is not a variable a connection may read its password from. Rename it to start with ${SECRET_ENV_PREFIX} (for example ${SECRET_ENV_PREFIX}${name.replace(/^OVERDB_/, '')}), or, if it really is this connection's password, add it to ${ALLOWED_SECRET_ENV} on the server (comma-separated)`;
+}
 
 export type HostedCredential =
   /// No password: DynamoDB (the server's AWS role), or a trust/peer setup.
@@ -83,10 +112,11 @@ export interface HostedFile {
 }
 
 /// The variable a connection's password is expected in, when it has to be
-/// one: `shop-staging` → `OVERDB_SHOP_STAGING_PASSWORD`.
+/// one: `shop-staging` → `OVERDB_SECRET_SHOP_STAGING_PASSWORD`. Always under
+/// SECRET_ENV_PREFIX, the only names a server reads without being told to.
 export function secretEnvName(name: string): string {
   const slug = name.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
-  return `OVERDB_${slug || 'CONNECTION'}_PASSWORD`;
+  return `${SECRET_ENV_PREFIX}${slug || 'CONNECTION'}_PASSWORD`;
 }
 
 /// Who besides you can read this connection, for the agent mark: agents on
@@ -295,7 +325,7 @@ export function fromHosted(h: HostedConnection): Connection {
 const str = (v: unknown): v is string => typeof v === 'string' && v.trim().length > 0;
 const optStr = (v: unknown) => v === undefined || typeof v === 'string';
 
-function parseOne(raw: unknown, at: number): HostedConnection | string {
+function parseOne(raw: unknown, at: number, allowed: ReadonlySet<string>): HostedConnection | string {
   if (!raw || typeof raw !== 'object') return `connection ${at + 1} is not an object`;
   const r = raw as Record<string, unknown>;
   const label = str(r.name) ? r.name : `connection ${at + 1}`;
@@ -319,9 +349,11 @@ function parseOne(raw: unknown, at: number): HostedConnection | string {
   let credential: HostedCredential;
   if (c?.source === 'none' || c?.source === 'aws-iam') credential = { source: c.source };
   else if (c?.source === 'secret' && typeof c.env === 'string' && ENV_VAR_RE.test(c.env)) {
+    const problem = secretEnvProblem(c.env, allowed);
+    if (problem) return `${label}: ${problem}`;
     credential = { source: 'secret', env: c.env };
   } else {
-    return `${label}: credential must be {"source":"none"}, {"source":"aws-iam"} or {"source":"secret","env":"AN_ENV_VAR"}`;
+    return `${label}: credential must be {"source":"none"}, {"source":"aws-iam"} or {"source":"secret","env":"${SECRET_ENV_PREFIX}…"}`;
   }
   if (credential.source === 'aws-iam' && r.engine === 'dynamodb') {
     return `${label}: DynamoDB signs in with the server's AWS role; use {"source":"none"}`;
@@ -333,7 +365,13 @@ function parseOne(raw: unknown, at: number): HostedConnection | string {
 /// The connections in a hosted file, and what was wrong with the rest. A
 /// bad entry is skipped and reported rather than failing the file: one
 /// typo should not take every other database away from the agents.
-export function parseHostedFile(raw: unknown): { connections: Connection[]; contexts: Record<string, HostedContext>; problems: string[] } {
+/// `allowedSecretEnv`: the operator's extra password variables, from the
+/// server's environment (allowedSecretEnv) — never from the file.
+export function parseHostedFile(
+  raw: unknown,
+  opts: { allowedSecretEnv?: ReadonlySet<string> } = {},
+): { connections: Connection[]; contexts: Record<string, HostedContext>; problems: string[] } {
+  const allowed = opts.allowedSecretEnv ?? new Set<string>();
   const file = raw as Partial<HostedFile> | null;
   if (!file || typeof file !== 'object' || !Array.isArray(file.connections)) {
     return { connections: [], contexts: {}, problems: ['the file needs a "connections" list'] };
@@ -346,7 +384,7 @@ export function parseHostedFile(raw: unknown): { connections: Connection[]; cont
   const contexts: Record<string, HostedContext> = {};
   const seen = new Set<string>();
   file.connections.forEach((raw, at) => {
-    const parsed = parseOne(raw, at);
+    const parsed = parseOne(raw, at, allowed);
     if (typeof parsed === 'string') return void problems.push(parsed);
     const key = parsed.name.toLowerCase();
     if (seen.has(key) || seen.has(parsed.id)) return void problems.push(`${parsed.name} appears twice; the first is used`);

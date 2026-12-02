@@ -16,6 +16,7 @@ import type { ColumnInfo, ForeignKeyInfo, IndexInfo } from '../shared/types';
 import { pgColumn, pgIdent as q } from '../shared/pgCopy';
 import type { ConnectSpec } from '../db/adapter';
 import { tlsOptions } from '../db/tls';
+import { pgReadOnly } from './readOnly';
 
 export interface PgEndpoint {
   host?: string;
@@ -44,8 +45,9 @@ export interface PgBuildRequest {
   catalog: PgTable[];
   redshift: boolean;
   login: { user: string; password: string } | null;
-  /// The copy's `postgres` password. Main turns on password login once the
-  /// build is done; until then the build alone reaches it.
+  /// The copy's `postgres` password. initdb made the instance with it and
+  /// password login on (src/main/instances.ts), so the target endpoint signs
+  /// in with it; it is set once more at the end.
   admin: string;
 }
 
@@ -102,6 +104,10 @@ export async function buildPostgres(req: PgBuildRequest, progress: (p: BuildProg
   await target.connect();
 
   try {
+    // Every read of your server runs in a read-only transaction of its own
+    // (pgReadOnly). The session default too, where the server takes it —
+    // Redshift may not — for anything that reads outside one.
+    await source.query('SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY').catch(() => undefined);
     await source.query("SET TIME ZONE 'UTC'").catch(() => undefined);
     await target.query("SET TIME ZONE 'UTC'");
     // Loading, not running the app: no triggers or key checks while rows
@@ -142,7 +148,7 @@ export async function buildPostgres(req: PgBuildRequest, progress: (p: BuildProg
     const copy = async (ref: TableRef, where: string, params: unknown[]): Promise<number> => {
       const cols = columnsOf(ref);
       if (cols.length === 0) return 0;
-      const res = await source.query({ text: `SELECT ${cols.map(q).join(', ')} FROM ${qt(ref)}${where}`, values: params, rowMode: 'array' });
+      const res = await pgReadOnly(source, () => source.query({ text: `SELECT ${cols.map(q).join(', ')} FROM ${qt(ref)}${where}`, values: params, rowMode: 'array' }));
       const rows = res.rows as unknown[][];
       if (rows.length === 0) return 0;
       const hex = binary.get(tableKey(ref));
@@ -364,14 +370,19 @@ async function finishTables(target: Client, plan: BuildPlan, catalog: PgTable[],
 /// here, so a view using one is reported, not fatal; views over views are
 /// retried until a pass makes no progress.
 async function copyViews(source: Client, target: Client, plan: BuildPlan, report: BuildReport): Promise<void> {
-  const r = await source
-    .query({ text: 'SELECT schemaname, viewname, definition FROM pg_views WHERE schemaname = ANY($1)', values: [plan.schemas], rowMode: 'array' })
+  // Each attempt in a read-only transaction of its own: a refused
+  // statement ends the one it ran in.
+  const r = await pgReadOnly(source, () =>
+    source.query({ text: 'SELECT schemaname, viewname, definition FROM pg_views WHERE schemaname = ANY($1)', values: [plan.schemas], rowMode: 'array' }),
+  )
     .catch(() =>
-      source.query({
-        text: `SELECT schemaname, viewname, definition FROM pg_views WHERE schemaname IN (${plan.schemas.map((_, i) => `$${i + 1}`).join(', ') || 'NULL'})`,
-        values: plan.schemas,
-        rowMode: 'array',
-      }),
+      pgReadOnly(source, () =>
+        source.query({
+          text: `SELECT schemaname, viewname, definition FROM pg_views WHERE schemaname IN (${plan.schemas.map((_, i) => `$${i + 1}`).join(', ') || 'NULL'})`,
+          values: plan.schemas,
+          rowMode: 'array',
+        }),
+      ),
     )
     .catch(() => null);
   let pending = ((r?.rows ?? []) as string[][]).map(([s, v, def]) => ({ s, v, def }));

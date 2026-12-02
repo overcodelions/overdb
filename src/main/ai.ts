@@ -13,6 +13,27 @@ import { spawn } from 'node:child_process';
 export type AiTool = 'claude' | 'codex' | 'gemini';
 export const AI_TOOLS: AiTool[] = ['claude', 'codex', 'gemini'];
 
+/// The tool name is the program main runs, and it arrives over IPC. Only
+/// the three names above are ever spawned.
+export function isAiTool(tool: unknown): tool is AiTool {
+  return typeof tool === 'string' && (AI_TOOLS as string[]).includes(tool);
+}
+
+/// Why a model name cannot be passed to a CLI, or null when it can.
+///
+/// The name comes from Settings, which the window writes. It is passed as
+/// one `--model=<name>` token, so it cannot become a flag of its own — but
+/// a name that starts with `-`, or carries whitespace or control
+/// characters, is not a model name either, and is refused rather than
+/// handed to a parser to guess at.
+export function modelProblem(model: string): string | null {
+  if (!model) return null;
+  if (model.length > 200) return 'That model name is too long.';
+  if (model.startsWith('-')) return 'A model name cannot start with "-".';
+  if (/[\s\x00-\x1f\x7f]/.test(model)) return 'A model name cannot contain spaces or control characters.';
+  return null;
+}
+
 /// Long enough for a real answer over a wide schema, short enough that a
 /// wedged CLI doesn't leave the panel spinning forever.
 const TIMEOUT_MS = 90_000;
@@ -48,23 +69,45 @@ export const DEFAULT_FAST_MODELS: Record<AiTool, string> = {
   gemini: '',
 };
 
-function modelFlag(tool: AiTool, model: string): string[] {
-  if (!model) return [];
-  return tool === 'claude' ? ['--model', model] : ['-m', model];
+/// One token, `--model=<name>`, which all three CLIs accept: a separate
+/// value argument is one a parser can be talked into reading as a flag.
+/// Callers check `modelProblem` first.
+function modelFlag(model: string): string[] {
+  return model ? [`--model=${model}`] : [];
 }
 
-function argsForTool(tool: AiTool): string[] {
-  //   claude -p -   : print mode, prompt from stdin
-  //   gemini -p -   : same shape
-  //   codex exec -  : non-interactive exec; --skip-git-repo-check lets it
-  //                   run from any cwd, which matters because overdb has no
-  //                   repo of its own to sit in.
+/// Everything after the tool's name, for a one-shot answer.
+///
+/// A one-shot is a prompt in and text out, and it must be nothing more:
+/// the prompt carries schema, and sometimes a statement and an error the
+/// user pasted, and a model with tools could act on any of it — read the
+/// repo's .env, run a shell, call a database MCP server. So each CLI runs
+/// with every tool it lets us take away taken away:
+///
+///   claude -p -   : print mode, prompt from stdin. `--tools=` is no tools
+///                   at all, `--strict-mcp-config` with no config is no MCP
+///                   servers, and dontAsk refuses anything that would ask.
+///   codex exec -  : non-interactive exec; --skip-git-repo-check lets it
+///                   run from any cwd, which matters because overdb has no
+///                   repo of its own to sit in. The read-only sandbox stops
+///                   its shell writing or reaching the network, and the
+///                   `mcp_servers` override drops the user's MCP servers.
+///   gemini -p -   : same shape as claude. The default approval mode, said
+///                   out loud so a user's settings cannot raise it: run
+///                   non-interactively, gemini leaves out every tool that
+///                   would ask for confirmation, which is its shell, edit
+///                   and write tools. Not `plan`, which older gemini
+///                   versions do not have and refuse to start with.
+///
+/// `src/main/aiOneShot.test.ts` fails if any of these goes missing.
+export function oneShotArgs(tool: AiTool, model: string): string[] {
   switch (tool) {
     case 'claude':
+      return ['-p', '-', '--tools=', '--strict-mcp-config', '--permission-mode=dontAsk', '--no-session-persistence', ...modelFlag(model)];
     case 'gemini':
-      return ['-p', '-'];
+      return ['-p', '-', '--approval-mode=default', ...modelFlag(model)];
     case 'codex':
-      return ['exec', '--skip-git-repo-check', '-'];
+      return ['exec', '--skip-git-repo-check', '--sandbox=read-only', '-c', 'mcp_servers={}', ...modelFlag(model), '-'];
   }
 }
 
@@ -97,9 +140,14 @@ export function runOneShot(
   prompt: string,
   opts: { model?: string; timeoutMs?: number } = {},
 ): Promise<AiResult> {
+  // Both arrive from the window (the tool directly, the model through
+  // Settings). Checked here, before anything is spawned, so every caller
+  // gets the check whether or not it remembered to make it.
+  if (!isAiTool(tool)) return Promise.resolve({ ok: false, output: '', error: 'Unknown AI tool.', tool });
+  const bad = modelProblem(opts.model ?? '');
+  if (bad) return Promise.resolve({ ok: false, output: '', error: bad, tool });
   return new Promise((resolve) => {
-    const args = [...argsForTool(tool), ...modelFlag(tool, opts.model ?? '')];
-    const child = spawn(tool, args, { env: process.env });
+    const child = spawn(tool, oneShotArgs(tool, opts.model ?? ''), { env: process.env });
     let stdout = '';
     let stderr = '';
     let settled = false;
@@ -162,7 +210,7 @@ export function extractSql(markdown: string): string | null {
 // no shell. That matters more than it sounds: a repo usually holds a `.env`
 // with the database's own credentials, and an agent with a shell could
 // connect to the database directly and walk straight past the write gate.
-// codex's read-only sandbox still runs shell commands, and gemini's plan
+// codex's read-only sandbox still runs shell commands, and gemini's approval
 // mode is not a tool list — so both stay schema-only in this flow.
 //
 // What the arguments below guarantee, each on its own:
@@ -177,13 +225,34 @@ export function extractSql(markdown: string): string | null {
 /// The only tools the investigation may use.
 export const INVESTIGATE_TOOLS = ['Read', 'Grep', 'Glob'] as const;
 
+/// Files the investigation may not read, as gitignore-style names. The same
+/// set src/main/repoScan.ts never opens — dotenv files, keys and keystores,
+/// anything called secret(s) or credentials — plus the credential files
+/// other tools keep in a home directory, which a monorepo or a dotfiles
+/// checkout sometimes carries.
+export const SECRET_FILES = [
+  '.env*', '*.pem', '*.key', '*.p12', '*.pfx', '*.jks', '*.keystore',
+  'secret*', 'credentials*', 'id_rsa*', 'id_ed25519*', '.npmrc', '.pgpass', '.netrc',
+] as const;
+/// Directories whose every file is off limits.
+export const SECRET_DIRS = ['secrets', '.aws', '.ssh'] as const;
+
+/// `Read(...)` deny rules for one root: `./` for the working directory, or
+/// an absolute path, which claude's rule syntax spells with a leading `/`.
+function denyUnder(root: string): string[] {
+  return [
+    ...SECRET_FILES.flatMap((f) => [`Read(${root}/${f})`, `Read(${root}/**/${f})`]),
+    ...SECRET_DIRS.flatMap((d) => [`Read(${root}/${d}/**)`, `Read(${root}/**/${d}/**)`]),
+  ];
+}
+
 /// Everything after `claude`. `=` forms throughout: the variadic options
 /// would otherwise swallow the arguments after them.
 /// `addDirs`: more repos claude may read besides the working directory —
 /// with their secrets denied the same way, by absolute path.
 export function investigateArgs(model: string, addDirs: readonly string[] = []): string[] {
-  const deny = ['Read(./.env*)', 'Read(./**/.env*)', 'Read(./**/*.pem)', 'Read(./**/*.key)'];
-  for (const d of addDirs) deny.push(`Read(/${d}/.env*)`, `Read(/${d}/**/.env*)`, `Read(/${d}/**/*.pem)`, `Read(/${d}/**/*.key)`);
+  const deny = denyUnder('.');
+  for (const d of addDirs) deny.push(...denyUnder(`/${d}`));
   return [
     '-p',
     '-',
@@ -196,7 +265,7 @@ export function investigateArgs(model: string, addDirs: readonly string[] = []):
     ...addDirs.flatMap((d) => ['--add-dir', d]),
     '--permission-mode=dontAsk',
     '--no-session-persistence',
-    ...modelFlag('claude', model),
+    ...modelFlag(model),
   ];
 }
 
@@ -257,6 +326,10 @@ export function runInvestigation(
   prompt: string,
   opts: { cwd: string; addDirs?: readonly string[]; model?: string; timeoutMs?: number; onStep: (step: InvestigationStep) => void },
 ): Investigation {
+  const bad = modelProblem(opts.model ?? '');
+  if (bad) {
+    return { result: Promise.resolve({ ok: false, output: '', error: bad, tool: 'claude' }), cancel: () => undefined };
+  }
   const child = spawn('claude', investigateArgs(opts.model ?? '', opts.addDirs ?? []), { cwd: opts.cwd, env: process.env });
   let stdout = '';
   let stderr = '';

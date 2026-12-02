@@ -58,31 +58,51 @@ export const VARIANTS: Record<Variant, VariantInfo> = {
 /// Not cosmetic. Redshift and Aurora sit behind managed endpoints that
 /// refuse unencrypted connections outright, and the error they return for
 /// that ("no pg_hba.conf entry ... SSL off") names a file the user cannot
-/// see and does not mention TLS as the remedy. Defaulting these to
-/// `require` is the difference between a connection that works when you
-/// pick it and one that fails with an unreadable message.
+/// see and does not mention TLS as the remedy.
+///
+/// Every flavour that takes TLS starts at verify-full. These four used to
+/// start at `require`, because Amazon's RDS certificates chain to roots no
+/// stock trust store carries and verify-full simply failed. overdb now
+/// ships Amazon's RDS bundle and trusts it for RDS and Redshift hosts (see
+/// src/db/tls.ts), so the encrypted-to-anyone default is no longer the
+/// price of a connection that works. Cockroach clusters run their own CA,
+/// and the CA-file field is where that goes; a failure says so.
 ///
 /// Applied only when the TYPE is chosen — never retroactively to a saved
 /// connection, whose settings are the user's, not ours.
 export function variantDefaults(variant: Variant): { port?: number; ssl?: SslMode } {
   switch (variant) {
     case 'redshift':
-      return { port: 5439, ssl: 'require' };
+      return { port: 5439, ssl: 'verify-full' };
     case 'aurora-postgres':
-      return { port: 5432, ssl: 'require' };
+      return { port: 5432, ssl: 'verify-full' };
     case 'cockroach':
-      return { port: 26257, ssl: 'require' };
+      return { port: 26257, ssl: 'verify-full' };
     case 'timescale':
     case 'postgres':
       return { port: 5432, ssl: 'verify-full' };
     case 'aurora-mysql':
-      return { port: 3306, ssl: 'require' };
+      return { port: 3306, ssl: 'verify-full' };
     case 'mysql':
     case 'mariadb':
       return { port: 3306, ssl: 'verify-full' };
     default:
       return {};
   }
+}
+
+/// Endpoints whose certificates chain to Amazon's RDS roots rather than to
+/// anything in a stock trust store. RDS and Aurora present certificates
+/// from Amazon's own per-region CAs, so verify-full against one of these
+/// fails out of the box unless the RDS bundle is trusted — which
+/// src/db/tls.ts does for exactly these hosts. Here rather than there so
+/// the renderer's connect diagnosis can say the same thing. The China
+/// regions live under amazonaws.com.cn rather than amazonaws.com, and are
+/// the same services, so they are matched too.
+const AWS_DATABASE_HOST = /\.(?:rds|redshift|redshift-serverless)\.amazonaws\.com(?:\.cn)?$/i;
+
+export function isAwsDatabaseHost(host: string | undefined): boolean {
+  return Boolean(host && AWS_DATABASE_HOST.test(host.trim().replace(/\.$/, '')));
 }
 
 /// The type picker's own order: families together, the plain one first in

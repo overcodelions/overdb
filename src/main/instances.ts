@@ -142,26 +142,89 @@ export function compareVersions(a: string, b: string): number {
   return 0;
 }
 
-/// An empty data directory with a root account and no password, the way
-/// the server makes one for a fresh install.
-export async function initialize(bin: Mysqld, datadir: string): Promise<void> {
-  await fs.mkdir(path.dirname(datadir), { recursive: true });
-  if (flavorOf(bin) === 'mariadb') return initializeMariadb(bin, datadir);
-  if (flavorOf(bin) === 'postgres') return initializePostgres(bin, datadir);
-  const log = path.join(path.dirname(datadir), 'initialize.log');
-  const r = await run(bin.path, ['--no-defaults', '--initialize-insecure', `--datadir=${datadir}`, `--log-error=${log}`]);
-  if (r.code !== 0) {
-    const tail = await fs.readFile(log, 'utf-8').catch(() => r.out);
-    throw new Error(`mysqld could not create a data directory: ${lastLines(tail)}`);
+/// What a fresh data directory still needs before it is used: for MariaDB,
+/// the file that sets root's password, passed to its first start (see
+/// initializeMariadb) and removed once that start has read it.
+export interface Initialized {
+  firstStart: string | null;
+}
+
+/// An empty data directory whose superuser — root, or postgres — already
+/// has `admin` as its password, so the server never once runs with an
+/// account anyone on this machine could walk into. A build copies your
+/// data into it, possibly production's, long before it finishes; the
+/// loopback port is open to every local user all that time.
+export async function initialize(bin: Mysqld, datadir: string, admin: string): Promise<Initialized> {
+  if (!admin) throw new Error('A copy needs a password for its superuser.');
+  const dir = path.dirname(datadir);
+  await fs.mkdir(dir, { recursive: true });
+  if (flavorOf(bin) === 'mariadb') return initializeMariadb(bin, datadir, admin);
+  if (flavorOf(bin) === 'postgres') {
+    await initializePostgres(bin, datadir, admin);
+    return { firstStart: null };
   }
+  const log = path.join(dir, 'initialize.log');
+  // `--initialize-insecure` makes root with no password, and the init file
+  // gives it one before initializing ends. Initializing never listens on a
+  // port, so there is no moment anyone could sign in without it.
+  const initFile = path.join(dir, 'initialize.sql');
+  await writePrivate(initFile, rootPasswordSql(admin, ['localhost']));
+  try {
+    const r = await run(bin.path, mysqlInitArgs(datadir, log, initFile));
+    if (r.code !== 0) {
+      const tail = await fs.readFile(log, 'utf-8').catch(() => r.out);
+      throw new Error(`mysqld could not create a data directory: ${lastLines(tail)}`);
+    }
+  } finally {
+    await fs.rm(initFile, { force: true });
+  }
+  return { firstStart: null };
+}
+
+/// The password a copy's superuser gets: one of its own — unless you
+/// connect as that very account, which keeps yours so the same connection
+/// works. Not an empty one, though, which is no password at all while your
+/// data is copied in, nor one on several lines, which initdb's password
+/// file cannot hold; those get their own too.
+export function copyAdminPassword(login: { user: string; password: string } | null, superuser: string, random: () => string): string {
+  if (login && login.user === superuser && login.password && !/[\r\n]/.test(login.password)) return login.password;
+  return random();
+}
+
+export function mysqlInitArgs(datadir: string, log: string, initFile: string): string[] {
+  return ['--no-defaults', '--initialize-insecure', `--datadir=${datadir}`, `--log-error=${log}`, `--init-file=${initFile}`];
+}
+
+/// A file only this user can read, made fresh: it holds a password.
+async function writePrivate(file: string, text: string): Promise<void> {
+  await fs.rm(file, { force: true });
+  await fs.writeFile(file, text, { mode: 0o600, flag: 'wx' });
+}
+
+/// A string literal MySQL and MariaDB read back as exactly `s`, for a
+/// statement written to a file rather than sent with parameters. Kept on
+/// one line: older servers read an init file a line at a time.
+export function mysqlString(s: string): string {
+  const esc: Record<string, string> = { '\\': '\\\\', "'": "\\'", '"': '\\"', '\0': '\\0', '\n': '\\n', '\r': '\\r', '\x1a': '\\Z' };
+  return `'${s.replace(/[\\'"\0\n\r\x1a]/g, (c) => esc[c])}'`;
+}
+
+/// Statements giving root at each of `hosts` the password `admin`, one per
+/// line. `IF EXISTS` where the server knows it, so a host the install did
+/// not make is passed over rather than stopping the server.
+export function rootPasswordSql(admin: string, hosts: string[], ifExists = false): string {
+  return hosts.map((h) => `ALTER USER ${ifExists ? 'IF EXISTS ' : ''}'root'@${mysqlString(h)} IDENTIFIED BY ${mysqlString(admin)};`).join('\n') + '\n';
 }
 
 /// MariaDB's mysqld has no `--initialize`: its install script makes the
 /// directory, beside mysqld in Homebrew and under `scripts/` in a tarball.
 /// Root gets a plain password login, empty, like MySQL's
 /// `--initialize-insecure`, rather than MariaDB's default of the unix socket
-/// for the OS user who ran the script.
-async function initializeMariadb(bin: Mysqld, datadir: string): Promise<void> {
+/// for the OS user who ran the script. The script runs the server in
+/// bootstrap mode, where account statements are refused, so the password is
+/// set by an init file on the first start instead: the server reads it
+/// before it takes a single connection.
+async function initializeMariadb(bin: Mysqld, datadir: string, admin: string): Promise<Initialized> {
   const binDir = path.dirname(bin.path);
   const basedir = path.dirname(binDir);
   let script: string | null = null;
@@ -182,16 +245,35 @@ async function initializeMariadb(bin: Mysqld, datadir: string): Promise<void> {
     '--skip-name-resolve',
   ]);
   if (r.code !== 0) throw new Error(`mariadb-install-db could not create a data directory: ${lastLines(r.out)}`);
+  // Every root the script makes: localhost, both loopbacks, and this
+  // machine's name, which is what the server's @@hostname reads.
+  const firstStart = path.join(path.dirname(datadir), 'first-start.sql');
+  const hosts = [...new Set(['localhost', '127.0.0.1', '::1', os.hostname(), os.hostname().toLowerCase()])];
+  await writePrivate(firstStart, rootPasswordSql(admin, hosts, true) + 'FLUSH PRIVILEGES;\n');
+  return { firstStart };
 }
 
-/// `initdb` beside the server: a superuser `postgres` with no password,
-/// trusted because the server only ever listens on loopback and a socket in
-/// the temp directory. UTF-8 and the C locale, so text sorts and compares
-/// the same on every machine.
-async function initializePostgres(bin: Mysqld, datadir: string): Promise<void> {
+/// `initdb` beside the server: a superuser `postgres` whose password is
+/// `admin`, read from a file only this user can read and removed as soon as
+/// initdb is done, and asked for on every login from the first start.
+/// UTF-8 and the C locale, so text sorts and compares the same on every
+/// machine.
+async function initializePostgres(bin: Mysqld, datadir: string, admin: string): Promise<void> {
   const initdb = path.join(path.dirname(bin.path), 'initdb');
-  const r = await run(initdb, ['-D', datadir, '-U', 'postgres', '--auth=trust', '-E', 'UTF8', '--locale=C', '--no-instructions']);
-  if (r.code !== 0) throw new Error(`initdb could not create a data directory: ${lastLines(r.out)}`);
+  // initdb reads the first line of the file as the password.
+  if (/[\r\n]/.test(admin)) throw new Error('A copy’s superuser password cannot span lines.');
+  const pwfile = path.join(path.dirname(datadir), 'initdb.pw');
+  await writePrivate(pwfile, `${admin}\n`);
+  try {
+    const r = await run(initdb, postgresInitArgs(datadir, pwfile));
+    if (r.code !== 0) throw new Error(`initdb could not create a data directory: ${lastLines(r.out)}`);
+  } finally {
+    await fs.rm(pwfile, { force: true });
+  }
+}
+
+export function postgresInitArgs(datadir: string, pwfile: string): string[] {
+  return ['-D', datadir, '-U', 'postgres', `--pwfile=${pwfile}`, '--auth=scram-sha-256', '-E', 'UTF8', '--locale=C', '--no-instructions'];
 }
 
 function lastLines(text: string, n = 4): string {
@@ -263,17 +345,20 @@ export function settingFlags(settings: Record<string, string> | undefined): stri
 /// that one start — never five servers on one data directory.
 const starting = new Map<string, Promise<Running>>();
 
-export function start(id: string, bin: Mysqld, datadir: string, port?: number, settings?: Record<string, string>): Promise<Running> {
+/// `initFile`: MySQL and MariaDB only, statements the server runs before it
+/// takes a connection — a fresh MariaDB directory's first start (see
+/// initialize). Never anything a connection or record supplies.
+export function start(id: string, bin: Mysqld, datadir: string, port?: number, settings?: Record<string, string>, initFile?: string): Promise<Running> {
   const pending = starting.get(id);
   if (pending) return pending;
   const existing = running.get(id);
   if (existing && existing.proc.exitCode === null) return Promise.resolve(existing);
-  const p = startNow(id, bin, datadir, port, settings).finally(() => starting.delete(id));
+  const p = startNow(id, bin, datadir, port, settings, initFile).finally(() => starting.delete(id));
   starting.set(id, p);
   return p;
 }
 
-async function startNow(id: string, bin: Mysqld, datadir: string, port?: number, settings?: Record<string, string>): Promise<Running> {
+async function startNow(id: string, bin: Mysqld, datadir: string, port?: number, settings?: Record<string, string>, initFile?: string): Promise<Running> {
   // A server on this directory that this session did not start — left by
   // an overdb that quit or reloaded — holds its files and maybe its port.
   await stopStray(datadir);
@@ -326,6 +411,7 @@ async function startNow(id: string, bin: Mysqld, datadir: string, port?: number,
       // No reading or writing files from SQL: a copy replays statements
       // from another server, and LOAD_FILE or INTO OUTFILE has no use here.
       `--secure-file-priv=${noFiles}`,
+      ...(initFile ? [`--init-file=${initFile}`] : []),
     ],
     { stdio: 'ignore', detached: false },
   );
@@ -431,9 +517,11 @@ export function runningIds(): string[] {
   return [...running.keys()];
 }
 
-/// A built Postgres copy takes passwords only, from here on: the build ran
-/// with trust, which lets anyone on this machine in as anyone. Its
-/// `postgres` password is the one the build set, kept in the secret store.
+/// A built Postgres copy takes passwords only. initdb already wrote it so
+/// (see initializePostgres); this writes it again in overdb's own words,
+/// without initdb's replication lines, and is safe to run any number of
+/// times. Its `postgres` password is the one the build set, kept in the
+/// secret store.
 export async function requirePasswords(datadir: string): Promise<void> {
   await fs.writeFile(
     path.join(datadir, 'pg_hba.conf'),

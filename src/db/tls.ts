@@ -32,7 +32,9 @@
 
 import fs from 'node:fs';
 import os from 'node:os';
+import { rootCertificates } from 'node:tls';
 import { expandHome } from '../shared/argv';
+import { isAwsDatabaseHost } from '../shared/engines';
 import type { ConnectSpec } from './adapter';
 
 export interface TlsOptions {
@@ -73,6 +75,15 @@ function readPem(raw: string, what: string): string {
   }
 }
 
+/// The mode that will actually be enforced. `require` with a CA file is
+/// verify-ca: someone who went to the trouble of naming the root they trust
+/// meant for it to be checked, and encrypting while ignoring it would leave
+/// them believing they were protected by a file nothing ever read.
+export function effectiveSslMode(spec: Pick<ConnectSpec, 'ssl' | 'sslRootCert'>): ConnectSpec['ssl'] {
+  if (spec.ssl === 'require' && spec.sslRootCert?.trim()) return 'verify-ca';
+  return spec.ssl;
+}
+
 /// `undefined` means "no TLS", which is what both drivers expect for off.
 export function tlsOptions(spec: ConnectSpec): TlsOptions | undefined {
   if (!spec.ssl || spec.ssl === 'disable') {
@@ -88,10 +99,19 @@ export function tlsOptions(spec: ConnectSpec): TlsOptions | undefined {
     return undefined;
   }
 
-  const verify = spec.ssl === 'verify-ca' || spec.ssl === 'verify-full';
+  const mode = effectiveSslMode(spec);
+  const verify = mode === 'verify-ca' || mode === 'verify-full';
   const options: TlsOptions = { rejectUnauthorized: verify };
+  const name = spec.tlsServerName ?? spec.host;
 
-  if (spec.sslRootCert) options.ca = readPem(spec.sslRootCert, 'CA certificate');
+  if (spec.sslRootCert) {
+    options.ca = readPem(spec.sslRootCert, 'CA certificate');
+  } else if (verify && spec.awsCaBundle && isAwsDatabaseHost(name)) {
+    // Setting `ca` REPLACES Node's trust store rather than adding to it, so
+    // the stock roots go in alongside Amazon's: Redshift and some proxies
+    // present publicly-issued certificates, and those must keep verifying.
+    options.ca = [...rootCertificates, readPem(spec.awsCaBundle, 'Amazon RDS CA bundle')].join('\n');
+  }
   if (spec.sslCert) options.cert = readPem(spec.sslCert, 'client certificate');
   if (spec.sslKey) options.key = readPem(spec.sslKey, 'client key');
   if (spec.sslCert && !spec.sslKey) {
@@ -104,9 +124,8 @@ export function tlsOptions(spec: ConnectSpec): TlsOptions | undefined {
   if (verify) {
     // Verify against the name the user typed, not the address the socket
     // happens to reach — see the tunnel note in this file's header.
-    const name = spec.tlsServerName ?? spec.host;
     if (name) options.servername = name;
-    if (spec.ssl === 'verify-ca') {
+    if (mode === 'verify-ca') {
       // Node has no flag for "chain yes, hostname no". Returning undefined
       // from checkServerIdentity is how you say the identity is acceptable;
       // chain verification has already happened by then and is unaffected.
@@ -115,14 +134,14 @@ export function tlsOptions(spec: ConnectSpec): TlsOptions | undefined {
   }
 
   if (spec.engine === 'mysql') {
-    options.verifyIdentity = spec.ssl === 'verify-full';
+    options.verifyIdentity = mode === 'verify-full';
     // mysql2 verifies the hostname against the address it dialled and gives
     // no way to say otherwise, so through a tunnel it would compare the
     // certificate to 127.0.0.1 — and, because it skips the check entirely
     // for an IP, it would not fail. It would quietly not verify. A silent
     // downgrade from the mode the user chose is the one outcome worth
     // refusing outright.
-    if (spec.ssl === 'verify-full' && spec.tlsServerName && spec.tlsServerName !== spec.host) {
+    if (mode === 'verify-full' && spec.tlsServerName && spec.tlsServerName !== spec.host) {
       throw new Error(
         'TLS: MySQL cannot do Verify full through an SSH tunnel — its driver checks the ' +
           'certificate against the address it connects to, which is the local end of the tunnel. ' +

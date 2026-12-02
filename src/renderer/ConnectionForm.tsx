@@ -193,6 +193,20 @@ export function ConnectionForm({
     : undefined;
   const tunnelError = tunnelDraft ? validateTunnel(tunnelDraft) : null;
 
+  /// Whether the server, account or route differs from what was saved. A
+  /// stored password stays with the endpoint it was saved for (src/main/
+  /// secrets.ts) and is not sent anywhere else, so this is when the form
+  /// has to ask for it again. A hint only: main decides.
+  const defaultPortFor = (e: string) => (e === 'mysql' ? 3306 : 5432);
+  const endpointMoved =
+    !!existing?.secretRef && isNetworkSql && (
+      existing.engine !== engine ||
+      (existing.host ?? '').trim().toLowerCase() !== host.trim().toLowerCase() ||
+      (existing.port ?? defaultPortFor(existing.engine)) !== (Number(port) || defaultPortFor(engine)) ||
+      (existing.user ?? '') !== user ||
+      (existing.tunnel?.target?.trim() ?? '') !== (tunnelDraft?.target ?? '')
+    );
+
   const runProbe = async () => {
     setProbe(await window.overdb.invoke('conn:probeSecret', {
       source: secretSource,
@@ -713,7 +727,7 @@ export function ConnectionForm({
                     <input type={showPassword ? 'text' : 'password'} className={`${INPUT} pr-9`}
                            value={password}
                            onChange={(e) => setPassword(e.target.value)}
-                           placeholder={editing ? 'Leave blank to keep the current one' : ''} />
+                           placeholder={editing ? (endpointMoved ? 'Type it again for the new server' : 'Leave blank to keep the current one') : ''} />
                     <button
                       type="button"
                       onClick={() => setShowPassword((v) => !v)}
@@ -725,6 +739,12 @@ export function ConnectionForm({
                     </button>
                   </div>
                 </Field>
+                {endpointMoved && !password && (
+                  <p className="mt-1.5 text-[11px] text-warn/90 leading-snug">
+                    The saved password stays with the server, user and tunnel it was saved for, and
+                    isn’t sent to a different one. Type it again to use it here.
+                  </p>
+                )}
                 {enc && !enc.encrypted ? (
                   <p className="mt-1.5 text-[11px] text-warn/90 leading-snug">
                     No OS keychain is available here, so a stored password is only base64 on disk —

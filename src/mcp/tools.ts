@@ -26,7 +26,7 @@ import { z } from 'zod';
 import type { Cell, ColumnMeta, Connection, SchemaSnapshot } from '../shared/types';
 import type { HealthSnapshot } from '../shared/health';
 import type { SlowQuerySupport, StatementStat } from '../shared/slowQueries';
-import { classify, splitStatements } from '../shared/sqlGuard';
+import { classify, sideEffect, splitStatements } from '../shared/sqlGuard';
 
 /// What a query hands back unless the agent asks for more, and the most it
 /// may ask for. A model's context is not the place for a table dump.
@@ -108,8 +108,17 @@ export function queryRefusal(sql: string, conn: Connection): string | null {
   if (statements.length === 0) return 'There is no statement to run.';
   if (statements.length > 1) return 'Send one statement at a time.';
   const kind = classify(statements[0].sql);
-  if (kind === 'read') return null;
-  return `overdb only runs reads for agents, and this reads as ${kind === 'unknown' ? 'something it cannot classify' : `a ${kind} statement`}. Nothing was sent to ${conn.name}.`;
+  if (kind !== 'read') {
+    return `overdb only runs reads for agents, and this reads as ${kind === 'unknown' ? 'something it cannot classify' : `a ${kind} statement`}. Nothing was sent to ${conn.name}.`;
+  }
+  // A SELECT can still end a session, read a server file or move a
+  // sequence, and the read-only session lets all of those through. See
+  // sideEffect in src/shared/sqlGuard.ts.
+  const effect = sideEffect(statements[0].sql, conn.engine);
+  if (effect) {
+    return `overdb only runs reads for agents, and this statement ${effect} — which a read-only session does not prevent. Nothing was sent to ${conn.name}.`;
+  }
+  return null;
 }
 
 /// Cells as JSON can carry them: binary as a description, long text cut.

@@ -8,7 +8,8 @@
 // and resolves each credential from what the server itself has:
 //
 //   aws-iam   an IAM token signed with the server's AWS role
-//   secret    an environment variable, set on this process by whoever runs it
+//   secret    an environment variable, set on this process by whoever runs it:
+//             OVERDB_SECRET_*, or a name listed in OVERDB_ALLOWED_SECRET_ENV
 //   none      nothing — DynamoDB uses the role through the provider chain
 //
 // The file is read on every call, so adding a connection to it needs no
@@ -20,7 +21,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 
 import type { Connection } from '../shared/types';
-import { hostedAgentContext, parseHostedFile, type HostedContext } from '../shared/hostedConnection';
+import { allowedSecretEnv, hostedAgentContext, parseHostedFile, secretEnvProblem, type HostedContext } from '../shared/hostedConnection';
 import { changedSince, describeText, serverInstructions } from '../shared/agentContext';
 import { specFor } from '../main/connectSpec';
 import { awsIamToken } from '../main/credentialImport/awsIam';
@@ -71,7 +72,7 @@ function connectionReader(file: string): () => { connections: Connection[]; cont
   return () => {
     let parsed: ReturnType<typeof parseHostedFile>;
     try {
-      parsed = parseHostedFile(JSON.parse(fs.readFileSync(file, 'utf-8')));
+      parsed = parseHostedFile(JSON.parse(fs.readFileSync(file, 'utf-8')), { allowedSecretEnv: allowedSecretEnv(process.env) });
     } catch (e) {
       parsed = { connections: [], contexts: {}, problems: [`can't read ${file}: ${e instanceof Error ? e.message : String(e)}`] };
     }
@@ -82,10 +83,15 @@ function connectionReader(file: string): () => { connections: Connection[]; cont
   };
 }
 
-async function credentialFor(conn: Connection): Promise<{ password?: string; user?: string }> {
+export async function credentialFor(conn: Connection, env: NodeJS.ProcessEnv = process.env): Promise<{ password?: string; user?: string }> {
   switch (conn.secretSource) {
     case 'env': {
-      const value = conn.secretEnvVar ? process.env[conn.secretEnvVar] : undefined;
+      // Checked again here, at the read: the value goes to whatever host
+      // the record names, so a variable the parse would refuse is never
+      // read, whichever path the connection came by.
+      const problem = conn.secretEnvVar ? secretEnvProblem(conn.secretEnvVar, allowedSecretEnv(env)) : 'no variable is named';
+      if (problem) throw new Error(`${conn.name}: ${problem}.`);
+      const value = env[conn.secretEnvVar!];
       if (!value) throw new Error(`${conn.secretEnvVar} is not set on this server, so ${conn.name} has no password.`);
       return { password: value };
     }

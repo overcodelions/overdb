@@ -87,7 +87,10 @@ function writeNow(): void {
   // Atomic write: tmp + rename so a crash mid-write doesn't leave a
   // half-written JSON that refuses to decode on next launch.
   const tmp = `${p}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(cached), { encoding: 'utf-8', mode: 0o600 });
+  // A tmp left behind by a crash would keep its own permissions — `mode`
+  // only applies to a file being created — so it goes first.
+  fs.rmSync(tmp, { force: true });
+  fs.writeFileSync(tmp, JSON.stringify(cached), { encoding: 'utf-8', mode: 0o600, flag: 'wx' });
   fs.renameSync(tmp, p);
   pendingSave = false;
 }
@@ -115,6 +118,83 @@ process.once('exit', () => {
     }
   }
 });
+
+/// What a connection's two arms — writes, and exposure to agents — are
+/// attached to. Change any of it and the arm no longer means what it did
+/// when it was given: writes that were fine on a dev box are not fine on
+/// the prod server the same row now points at, and a row retagged as prod
+/// must ask for its name to be typed like any other.
+function armTarget(c: Connection): string {
+  return JSON.stringify([
+    c.env,
+    c.engine,
+    (c.host ?? '').trim().toLowerCase(),
+    c.port ?? null,
+    c.database ?? '',
+    c.file ?? '',
+    c.region ?? '',
+    c.tunnel?.target?.trim() ?? '',
+  ]);
+}
+
+/// Whether `next` points somewhere other than `before` did, as far as the
+/// arms are concerned.
+export function armTargetChanged(before: Connection, next: Connection): boolean {
+  return armTarget(before) !== armTarget(next);
+}
+
+/// The list the window sent, with `writesEnabled` and `mcpExposed` taken
+/// from what main already holds rather than from the window.
+///
+/// Those two are only ever turned ON through `conn:setWrites` and
+/// `conn:setMcpExposed`, which ask for the name of a prod connection to be
+/// typed. `store:saveConnections` takes whole records, so trusting its copy
+/// of the flags let a row skip that: retag a writes-on dev connection as
+/// prod, or point it at another host, and the arm came along.
+///
+/// - An existing connection keeps the stored flags, and loses both when
+///   what they are attached to changes (see armTarget).
+/// - A new connection starts with both off. Nothing in the app creates a
+///   connection with either on, except main's own branch connections,
+///   which are writable local copies by design.
+/// - `vouched` names connections main itself pointed where they now point
+///   — a branch at the port its copy is running on. Those keep their
+///   stored flags across a change of port, and a new one may arrive with
+///   writes on.
+export function settleArms(
+  stored: readonly Connection[],
+  incoming: readonly Connection[],
+  vouched: ReadonlySet<string> = new Set(),
+): Connection[] {
+  const byId = new Map(stored.map((c) => [c.id, c]));
+  return incoming.map((next) => {
+    const before = byId.get(next.id);
+    let writesEnabled: boolean | undefined;
+    let mcpExposed: boolean | undefined;
+    if (!before) {
+      writesEnabled = vouched.has(next.id) && next.env !== 'prod' ? next.writesEnabled : undefined;
+      mcpExposed = undefined;
+    } else if (
+      vouched.has(next.id)
+        // A vouched move is a port: the copy restarted somewhere free.
+        // Anything else about it changing still drops the arms.
+        ? armTargetChanged({ ...before, port: undefined }, { ...next, port: undefined })
+        : armTargetChanged(before, next)
+    ) {
+      writesEnabled = undefined;
+      mcpExposed = undefined;
+    } else {
+      writesEnabled = before.writesEnabled;
+      mcpExposed = before.mcpExposed;
+    }
+    const { writesEnabled: _w, mcpExposed: _m, ...rest } = next;
+    return {
+      ...rest,
+      ...(writesEnabled ? { writesEnabled } : {}),
+      ...(mcpExposed ? { mcpExposed } : {}),
+    } as Connection;
+  });
+}
 
 /// For `overdb serve --mcp`, which runs beside the app rather than in it:
 /// the app may change a connection at any moment, so this reads the file on

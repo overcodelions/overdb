@@ -10,6 +10,12 @@
 // fails if any RETURN type mentions a credential-shaped name. Argument
 // types are deliberately not checked: passing a password IN is the whole
 // point of conn:setSecret.
+//
+// Main also talks to the renderer without being asked: every
+// MainToRendererEvent is pushed down `main:event`, and an event payload is a
+// return type by another name. A `conn:state` that grew the resolved spec
+// "for the status tooltip" would leak exactly as a getter would, so the
+// event union is held to the same rule.
 
 import fs from 'node:fs';
 import path from 'node:path';
@@ -27,8 +33,12 @@ const FORBIDDEN = /password|secret|token|credential|connectionString|ConnectSpec
 /// renamed an actual password to `hasPassword: string`.
 const ALLOWED_FLAG = /\bhas(Password|Secret)\s*\??\s*:\s*boolean/g;
 
+function typesSource(): string {
+  return fs.readFileSync(path.join(ROOT, 'src', 'shared', 'types.ts'), 'utf-8');
+}
+
 function invokeMapBody(): string {
-  const src = fs.readFileSync(path.join(ROOT, 'src', 'shared', 'types.ts'), 'utf-8');
+  const src = typesSource();
   const start = src.indexOf('export interface IPCInvokeMap');
   if (start < 0) throw new Error('IPCInvokeMap not found');
   const open = src.indexOf('{', start);
@@ -90,6 +100,51 @@ function returnTypes(): Array<{ channel: string; returns: string }> {
   return out;
 }
 
+/// The members of `export type MainToRendererEvent = | {…} | {…};`, each
+/// as written, with comments taken out so the prose between members cannot
+/// trip FORBIDDEN on its own. Split on `|` at depth 0 only — a member's own
+/// fields may hold unions (`'open' | 'closed'`).
+function eventMembers(): Array<{ kind: string; payload: string }> {
+  const src = typesSource();
+  const start = src.indexOf('export type MainToRendererEvent');
+  if (start < 0) throw new Error('MainToRendererEvent not found');
+  // Comments out first: the prose between members uses `<`, `>` and `;`
+  // freely, and any of those would throw off the depth count below.
+  const rest = src
+    .slice(src.indexOf('=', start) + 1)
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/\/\/[^\n]*/g, ' ');
+  let depth = 0;
+  let end = -1;
+  for (let i = 0; i < rest.length; i++) {
+    const ch = rest[i];
+    if (ch === '{' || ch === '(' || ch === '<' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ')' || ch === '>' || ch === ']') depth -= 1;
+    else if (ch === ';' && depth === 0) {
+      end = i;
+      break;
+    }
+  }
+  if (end < 0) throw new Error('unterminated MainToRendererEvent');
+  const body = rest.slice(0, end);
+  const members: string[] = [];
+  let current = '';
+  depth = 0;
+  for (const ch of body) {
+    if (ch === '{' || ch === '(' || ch === '<' || ch === '[') depth += 1;
+    else if (ch === '}' || ch === ')' || ch === '>' || ch === ']') depth -= 1;
+    if (ch === '|' && depth === 0) {
+      if (current.trim()) members.push(current.trim());
+      current = '';
+    } else current += ch;
+  }
+  if (current.trim()) members.push(current.trim());
+  return members.map((payload) => ({
+    kind: /kind\s*:\s*['"]([^'"]+)['"]/.exec(payload)?.[1] ?? payload,
+    payload,
+  }));
+}
+
 describe('the IPC seam and credentials', () => {
   it('no channel returns anything credential-shaped', () => {
     const offenders = returnTypes()
@@ -102,6 +157,29 @@ describe('the IPC seam and credentials', () => {
         '\nSecrets are resolved in main and posted straight to the connection host. ' +
         'The renderer must never be able to read one back.',
     ).toEqual([]);
+  });
+
+  it('no event main pushes to the renderer carries anything credential-shaped', () => {
+    // `kind` is taken out before the check: it names the event, and an event
+    // about a secret being saved is fine so long as it does not carry it.
+    const offenders = eventMembers()
+      .filter((e) =>
+        FORBIDDEN.test(e.payload.replace(ALLOWED_FLAG, '').replace(/kind\s*:\s*['"][^'"]*['"]/, '')),
+      )
+      .map((e) => `${e.kind}: ${e.payload.replace(/\s+/g, ' ')}`);
+    expect(
+      offenders,
+      'These MainToRendererEvent payloads carry a credential-shaped field:\n  ' +
+        offenders.join('\n  ') +
+        '\nEvents are pushed to the renderer unasked; a secret in one is as readable as a getter.',
+    ).toEqual([]);
+  });
+
+  it('the event parser actually found the union', () => {
+    const kinds = eventMembers().map((e) => e.kind);
+    expect(kinds.length).toBeGreaterThan(5);
+    expect(kinds).toContain('conn:state');
+    expect(kinds).toContain('update:available');
   });
 
   it('there is a setter and no getter', () => {

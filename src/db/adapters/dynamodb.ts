@@ -63,6 +63,7 @@ import {
   orderByProblem,
   parseTarget,
   prepareStatement,
+  scanPartiql,
   statementKind,
   type DynamoIndex,
   type DynamoTableShape,
@@ -510,12 +511,24 @@ export class DynamoAdapter implements DbAdapter {
     const maxRows = opts.maxRows ?? 1000;
     // PartiQL has no LIMIT clause; a written one becomes the request's row
     // limit. See prepareStatement in src/shared/dynamo.ts.
-    const { statement, limit } = prepareStatement(sql);
-    const kind = statementKind(statement);
+    const prepared = prepareStatement(sql);
+    const { limit } = prepared;
 
     // See note 1 in the header: on this engine the guard is a string check,
     // because there is nothing on the server to ask.
-    if ((this.spec?.readOnly ?? true) && !opts.write && kind !== 'select') {
+    //
+    // The check reads the statement with its comments taken out by
+    // scanPartiql, which reads strings, quoted names and both comment
+    // styles the way DynamoDB does, so `-- note` above a SELECT is fine and
+    // `/*--*/UPDATE …` still reads as the UPDATE it is. On a read-only
+    // connection that comment-free text is also what gets sent: the
+    // statement DynamoDB runs is then the one that was classified, with no
+    // second reading of the comments for the two to disagree about.
+    const guarded = (this.spec?.readOnly ?? true) && !opts.write;
+    const code = scanPartiql(prepared.statement).code.trim();
+    const kind = statementKind(code);
+    const statement = guarded ? code : prepared.statement;
+    if (guarded && kind !== 'select') {
       throw new Error(
         `This connection is read-only, so overdb will not send a ${kind.toUpperCase()}. ` +
           'DynamoDB has no server-side read-only mode — the check happened here, not at AWS, ' +
@@ -556,8 +569,12 @@ export class DynamoAdapter implements DbAdapter {
             NextToken: token,
             // Limit bounds items EVALUATED, which is a read-side idea: the
             // API rejects it on a write, and a write addresses one item by
-            // key anyway.
-            Limit: kind === 'select' ? cap - items.length : undefined,
+            // key anyway. That rejection is worth having: every statement
+            // the read-only check let through carries a Limit, so one it
+            // misread as a SELECT fails at AWS instead of writing. Only an
+            // armed write, or any statement on a read-write connection,
+            // goes without.
+            Limit: guarded || kind === 'select' ? cap - items.length : undefined,
           }),
           { abortSignal: controller.signal },
         );

@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
-import type { ColumnMeta, Connection, EnvSet } from '@shared/types';
+import type { ColumnMeta, Connection, Engine, EnvSet } from '@shared/types';
 import type { MatrixCell } from '@shared/fanout';
 import {
   columnMatrix,
@@ -427,7 +427,11 @@ export function FanoutPane({ envSet }: { envSet: EnvSet }): JSX.Element {
                     explaining={explaining}
                   />
                 ) : shown ? (
-                  <MemberResult run={shown} name={byId.get(shown.connectionId)?.name ?? 'member'} />
+                  <MemberResult
+                    run={shown}
+                    name={byId.get(shown.connectionId)?.name ?? 'member'}
+                    engine={byId.get(shown.connectionId)?.engine}
+                  />
                 ) : (
                   <DriftTable
                     runs={runs}
@@ -1307,7 +1311,7 @@ function compactRows(n: number): string {
 }
 
 /// One member's own answer, when the comparison is not the thing you want.
-function MemberResult({ run, name }: { run: MemberRun; name: string }): JSX.Element {
+function MemberResult({ run, name, engine }: { run: MemberRun; name: string; engine?: Engine }): JSX.Element {
   if (run.status === 'error') {
     return (
       <div className="p-4">
@@ -1331,7 +1335,7 @@ function MemberResult({ run, name }: { run: MemberRun; name: string }): JSX.Elem
         </p>
       )}
       <div className="flex-1 min-h-0">
-        <ResultGrid columns={run.columns} rows={run.rows} />
+        <ResultGrid columns={run.columns} rows={run.rows} engine={engine} />
       </div>
     </div>
   );

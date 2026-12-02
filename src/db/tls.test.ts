@@ -2,7 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
-import { tlsOptions } from './tls';
+import { rootCertificates } from 'node:tls';
+import { effectiveSslMode, tlsOptions } from './tls';
+import { isAwsDatabaseHost } from '../shared/engines';
 import type { ConnectSpec } from './adapter';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'overdb-tls-'));
@@ -125,5 +127,65 @@ describe('tlsOptions for MySQL', () => {
     expect(
       tlsOptions({ ...my, host: '127.0.0.1', tlsServerName: 'db.prod', ssl: 'verify-ca' }),
     ).toMatchObject({ rejectUnauthorized: true, verifyIdentity: false });
+  });
+});
+
+describe('require with a CA file', () => {
+  it('verifies the chain, as verify-ca does', () => {
+    const o = tlsOptions({ ...base, ssl: 'require', sslRootCert: caPath })!;
+    expect(o.rejectUnauthorized).toBe(true);
+    expect(o.ca).toBe('CA-PEM');
+    expect(o.checkServerIdentity?.()).toBeUndefined();
+    expect(effectiveSslMode({ ssl: 'require', sslRootCert: caPath })).toBe('verify-ca');
+  });
+
+  it('stays chain-only on MySQL too', () => {
+    const o = tlsOptions({ ...base, engine: 'mysql', ssl: 'require', sslRootCert: caPath })!;
+    expect(o).toMatchObject({ rejectUnauthorized: true, verifyIdentity: false });
+  });
+
+  it('leaves require without a CA file unverified', () => {
+    expect(effectiveSslMode({ ssl: 'require', sslRootCert: '  ' })).toBe('require');
+  });
+});
+
+describe('the Amazon RDS CA bundle', () => {
+  const bundle = path.join(dir, 'rds-bundle.pem');
+  fs.writeFileSync(bundle, 'RDS-BUNDLE-PEM');
+  const rds = { ...base, host: 'acme.cluster-abc123.us-east-1.rds.amazonaws.com', awsCaBundle: bundle };
+
+  it('knows an AWS database host when it sees one', () => {
+    expect(isAwsDatabaseHost('acme.abc123.us-east-1.rds.amazonaws.com')).toBe(true);
+    expect(isAwsDatabaseHost('acme.abc123.us-west-2.redshift.amazonaws.com')).toBe(true);
+    expect(isAwsDatabaseHost('acme.wg42.us-east-1.redshift-serverless.amazonaws.com')).toBe(true);
+    expect(isAwsDatabaseHost('acme.abc123.cn-north-1.rds.amazonaws.com.cn')).toBe(true);
+    expect(isAwsDatabaseHost('acme.abc123.cn-northwest-1.redshift.amazonaws.com.cn')).toBe(true);
+    expect(isAwsDatabaseHost('acme.wg42.cn-north-1.redshift-serverless.amazonaws.com.cn')).toBe(true);
+    expect(isAwsDatabaseHost('rds.amazonaws.com.attacker.example')).toBe(false);
+    expect(isAwsDatabaseHost('rds.amazonaws.com.cn.attacker.example')).toBe(false);
+    expect(isAwsDatabaseHost('db.example.com')).toBe(false);
+    expect(isAwsDatabaseHost(undefined)).toBe(false);
+  });
+
+  it("is trusted alongside Node's own roots, not instead of them", () => {
+    const o = tlsOptions({ ...rds, ssl: 'verify-full' })!;
+    expect(o.ca).toContain('RDS-BUNDLE-PEM');
+    // `ca` replaces the defaults, so dropping these would break every
+    // publicly-issued certificate on the same host family.
+    expect(o.ca).toContain(rootCertificates[0]);
+  });
+
+  it('follows the tunnel name, not the dialled address', () => {
+    const o = tlsOptions({ ...rds, host: '127.0.0.1', tlsServerName: rds.host, ssl: 'verify-full' })!;
+    expect(o.ca).toContain('RDS-BUNDLE-PEM');
+  });
+
+  it('gives way to a CA file the user chose', () => {
+    expect(tlsOptions({ ...rds, ssl: 'verify-full', sslRootCert: caPath })!.ca).toBe('CA-PEM');
+  });
+
+  it('is not used for any other host, or when nothing is verified', () => {
+    expect(tlsOptions({ ...rds, host: 'db.example.com', ssl: 'verify-full' })!.ca).toBeUndefined();
+    expect(tlsOptions({ ...rds, ssl: 'require' })!.ca).toBeUndefined();
   });
 });

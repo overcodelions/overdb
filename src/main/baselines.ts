@@ -27,8 +27,11 @@ import type { BuilderMessage, BuilderRequest, Endpoint } from '../builder/index'
 import type { PgTable } from '../builder/pg';
 import * as instances from './instances';
 import { copySecret, deleteSecret, getSecret, hasSecret, setSecret } from './secrets';
+import { secretEndpoint } from './credentials';
+import { rdsCaBundlePath } from './connectSpec';
 import { LocalRuntime, proxyEntry, readRecords, updateRecords, type Runtime } from './runtime';
-import { AuthPrimer, mysqlLogin, type Account } from './authPrimer';
+import { AuthPrimer, mysqlLogin, warmingTls, type Account } from './authPrimer';
+import type { Upstream } from './proxy';
 import { Store } from './store';
 import { HelperClient } from './helperClient';
 import * as helperInstall from './helperInstall';
@@ -63,16 +66,31 @@ async function rt(): Promise<Runtime> {
 /// gave it — what a connection with no stored password uses. A password
 /// fetched at connect time (1Password, a command, IAM) is not fetched here:
 /// that would mean a prompt, or a command run, at a service's connection.
-async function primerAccounts(sourceId: string): Promise<Account[]> {
+async function primerAccounts(sourceId: string, to: Upstream): Promise<Account[]> {
   const r = await readRecords(root());
   const base = r.baselines.find((b) => b.sourceConnectionId === sourceId);
   const conn = Store.load().connections.find((c) => c.id === sourceId);
   // caching_sha2_password is MySQL's; MariaDB and Postgres have no such cache.
   if (!conn || conn.engine !== 'mysql' || (base?.flavor && base.flavor !== 'mysql')) return [];
   const out: Account[] = [];
-  const stored = (!conn.secretSource || conn.secretSource === 'stored') && conn.secretRef ? getSecret(conn.secretRef) : undefined;
-  if (conn.user && stored) out.push({ user: conn.user, password: stored });
-  const target = proxyEntry(r, sourceId).target;
+  // Read for the server the connection points at now: a password saved for
+  // some other host is not sent here, the same rule connecting follows.
+  const stored = (!conn.secretSource || conn.secretSource === 'stored') && conn.secretRef ? getSecret(conn.secretRef, secretEndpoint(conn)) : undefined;
+  // The warming login at the real server is encrypted, and verified, the
+  // way the connection itself is; without these only a loopback upstream
+  // is warmed at all. A branch copy on this machine has no such TLS, so it
+  // is warmed without; see warmingTls.
+  const entry = proxyEntry(r, sourceId);
+  const tls = warmingTls(to, entry.server, {
+    ssl: conn.ssl,
+    sslRootCert: conn.sslRootCert,
+    sslCert: conn.sslCert,
+    sslKey: conn.sslKey,
+    tlsServerName: conn.tlsServerName,
+    awsCaBundle: rdsCaBundlePath(),
+  });
+  if (conn.user && stored) out.push({ user: conn.user, password: stored, ...(tls ? { tls } : {}) });
+  const target = entry.target;
   if (target.kind === 'ticket') {
     const t = r.tickets.find((x) => x.id === target.id);
     const ref = t ? baseOf(t, r.baselines)?.adminSecret : undefined;
@@ -84,7 +102,7 @@ async function primerAccounts(sourceId: string): Promise<Account[]> {
 
 /// overdb's own primer, for the proxies it runs itself. The helper has none.
 const primer = new AuthPrimer({
-  accounts: (source) => primerAccounts(source),
+  accounts: (source, to) => primerAccounts(source, to),
   login: mysqlLogin,
 });
 
@@ -229,24 +247,26 @@ export async function buildBaseline(args: BuildArgs): Promise<BaselineRecord> {
     log.write(`${p.stage.padEnd(8)} ${p.text}`);
     args.onProgress(p);
   };
+  const login = args.endpoint.user && args.endpoint.password !== undefined ? { user: args.endpoint.user, password: args.endpoint.password } : null;
+  const pg = instances.flavorOf(bin) === 'postgres';
+  const admin = instances.copyAdminPassword(login, pg ? 'postgres' : 'root', () => randomBytes(24).toString('base64url'));
+  let firstStart: string | null = null;
   try {
     say({ stage: 'start', text: `Creating an empty ${KIND[instances.flavorOf(bin)]} ${bin.version} instance` });
-    await instances.initialize(bin, datadir);
+    // The superuser has its password from the very start, not from the end
+    // of the build: the rows arrive long before that, and the port is open
+    // to every user on this machine meanwhile.
+    ({ firstStart } = await instances.initialize(bin, datadir, admin));
     if (args.signal.cancelled) throw new Error('Stopped.');
-    const inst = await instances.start(id, bin, datadir);
+    const inst = await instances.start(id, bin, datadir, undefined, undefined, firstStart ?? undefined);
     say({ stage: 'start', text: `Started it on port ${inst.port}` });
 
-    const login = args.endpoint.user && args.endpoint.password !== undefined ? { user: args.endpoint.user, password: args.endpoint.password } : null;
-    // The copy's superuser gets a password of its own — unless you connect
-    // as that very account, which keeps yours so the same connection works.
-    const pg = instances.flavorOf(bin) === 'postgres';
-    const admin = login && login.user === (pg ? 'postgres' : 'root') ? login.password : randomBytes(24).toString('base64url');
     const report = await runBuilder(
       instances.flavorOf(bin) === 'postgres'
         ? {
             op: 'buildPostgres',
             source: args.endpoint,
-            target: { host: '127.0.0.1', port: inst.port, user: 'postgres', password: '' },
+            target: { host: '127.0.0.1', port: inst.port, user: 'postgres', password: admin },
             plan: args.plan,
             catalog: args.catalog ?? [],
             redshift: !!args.redshift,
@@ -256,7 +276,7 @@ export async function buildBaseline(args: BuildArgs): Promise<BaselineRecord> {
         : {
             op: 'build',
             source: args.endpoint,
-            target: { host: '127.0.0.1', port: inst.port, user: 'root', password: '' },
+            target: { host: '127.0.0.1', port: inst.port, user: 'root', password: admin },
             plan: args.plan,
             login,
             admin,
@@ -267,7 +287,9 @@ export async function buildBaseline(args: BuildArgs): Promise<BaselineRecord> {
 
     say({ stage: 'finish', text: 'Stopping the instance — its data directory is the base' });
     await instances.stop(id);
-    // Built with no password asked; from here on, every login needs one.
+    // The builder signed in with the password, so the server has read it.
+    if (firstStart) await fs.rm(firstStart, { force: true });
+    // overdb's own pg_hba: every login needs a password, as it has all along.
     if (pg) await instances.requirePasswords(datadir);
     const adminSecret = `base-admin-${id}`;
     setSecret(adminSecret, admin);
@@ -303,6 +325,7 @@ export async function buildBaseline(args: BuildArgs): Promise<BaselineRecord> {
     return record;
   } catch (err) {
     await instances.stop(id).catch(() => undefined);
+    if (firstStart) await fs.rm(firstStart, { force: true }).catch(() => undefined);
     log.write(`FAILED   ${err instanceof Error ? err.message : String(err)}`);
     const sql = (err as { sql?: string })?.sql;
     if (sql) log.write(`statement:\n${sql}`);

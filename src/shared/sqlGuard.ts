@@ -24,23 +24,47 @@ export interface Statement {
 
 export type StatementKind = 'read' | 'write' | 'ddl' | 'txn' | 'unknown';
 
-/// Split on semicolons that are actually statement terminators.
-export function splitStatements(sql: string, engine: Engine = 'postgres'): Statement[] {
-  const out: Statement[] = [];
-  const mysql = engine === 'mysql';
-  let start = 0;
-  let i = 0;
+/// A character that can continue an identifier. Postgres only opens a
+/// dollar quote on a `$` that does NOT follow one of these: `a$b$` is an
+/// identifier, and reading its `$b$` as an opening quote would hide every
+/// semicolon up to the next `$b$` — which is how `select 1 as a$b$; drop
+/// table t; select $b$ $b$` used to pass for a single statement.
+const IDENT_CHAR = /[\p{L}\p{N}_$]/u;
 
-  const push = (end: number) => {
-    const raw = sql.slice(start, end);
-    if (!raw.trim()) return;
-    // Offsets bound the TRIMMED text. Whitespace between statements belongs
-    // to neither of them, and including it means replacing a statement eats
-    // the newline that separated it from the last — which silently welds two
-    // statements onto one line.
-    const lead = raw.length - raw.trimStart().length;
-    const trail = raw.length - raw.trimEnd().length;
-    out.push({ sql: raw.trim(), start: start + lead, end: end - trail });
+/// A plain word inside quotes: `"pg_terminate_backend"` is still a call to
+/// pg_terminate_backend, so maskSql keeps a quoted identifier's text when it
+/// is one word and blanks it otherwise.
+const PLAIN_WORD = /^[A-Za-z_][A-Za-z0-9_$]*$/;
+
+/// The statement with every string literal and comment blanked to spaces.
+///
+/// Same length as the input, so an offset found in the mask is an offset in
+/// the original — which is what lets the splitter find terminators here and
+/// slice the real text there. Newlines survive the blanking so a line in the
+/// mask is the same line in the editor.
+///
+/// This is the single scanner for "what is code and what is data": the
+/// splitter reads semicolons out of it, and sideEffect reads function names.
+/// Two scanners would disagree about some corner of the quoting rules, and
+/// that disagreement is exactly where a hidden statement goes.
+export function maskSql(sql: string, engine: Engine = 'postgres'): string {
+  return scanSql(sql, engine, ' ');
+}
+
+/// maskSql's scanner. `literal` is what a string, a dollar-quoted body or a
+/// quoted name is blanked WITH: a space for maskSql, and a mark for the
+/// splitter, which has to tell a fragment that is only a comment (nothing
+/// to run) from one that is only a string (something to run) — both are
+/// all spaces in maskSql's output.
+function scanSql(sql: string, engine: Engine, literal: string): string {
+  const mysql = engine === 'mysql';
+  let out = '';
+  let i = 0;
+  const blank = (from: number, to: number) => {
+    out += sql.slice(from, to).replace(/[^\n]/g, ' ');
+  };
+  const fill = (from: number, to: number) => {
+    out += sql.slice(from, to).replace(/[^\n]/g, literal);
   };
 
   while (i < sql.length) {
@@ -51,23 +75,32 @@ export function splitStatements(sql: string, engine: Engine = 'postgres'): State
     // a space) — but treating a bare `--` as a comment everywhere is the
     // safer error, since the alternative is executing comment text.
     if ((ch === '-' && next === '-') || (mysql && ch === '#')) {
+      const from = i;
       while (i < sql.length && sql[i] !== '\n') i += 1;
+      blank(from, i);
       continue;
     }
 
     if (ch === '/' && next === '*') {
+      const from = i;
       i += 2;
       while (i < sql.length && !(sql[i] === '*' && sql[i + 1] === '/')) i += 1;
-      i += 2;
+      i = Math.min(i + 2, sql.length);
+      blank(from, i);
       continue;
     }
 
-    // Single-quoted string. Both dialects escape a quote by doubling it;
-    // MySQL additionally honours backslash escapes.
+    // Single-quoted string. Every dialect escapes a quote by doubling it.
+    // MySQL also honours backslash escapes everywhere, and Postgres inside
+    // an E'' string — where `E'\''` is one quote character, and reading it
+    // as the end of the string would put the rest of the text outside it.
     if (ch === "'") {
+      const escapes =
+        mysql || (/[eE]/.test(sql[i - 1] ?? '') && !IDENT_CHAR.test(sql[i - 2] ?? ''));
+      const from = i;
       i += 1;
       while (i < sql.length) {
-        if (mysql && sql[i] === '\\') {
+        if (escapes && sql[i] === '\\') {
           i += 2;
           continue;
         }
@@ -81,64 +114,181 @@ export function splitStatements(sql: string, engine: Engine = 'postgres'): State
         }
         i += 1;
       }
+      i = Math.min(i, sql.length);
+      fill(from, i);
       continue;
     }
 
     // Double quotes are identifiers in Postgres/SQLite and strings in
-    // MySQL's default mode. Either way, skip to the close.
-    if (ch === '"') {
+    // MySQL's default mode; backticks are MySQL identifiers. Either way the
+    // close is the next undoubled quote.
+    if (ch === '"' || ch === '`') {
+      const from = i;
+      let closed = false;
       i += 1;
       while (i < sql.length) {
-        if (mysql && sql[i] === '\\') {
+        if (ch === '"' && mysql && sql[i] === '\\') {
           i += 2;
           continue;
         }
-        if (sql[i] === '"') {
-          if (sql[i + 1] === '"') {
+        if (sql[i] === ch) {
+          if (sql[i + 1] === ch) {
             i += 2;
             continue;
           }
           i += 1;
+          closed = true;
           break;
         }
         i += 1;
       }
-      continue;
-    }
-
-    // MySQL backtick identifier.
-    if (ch === '`') {
-      i += 1;
-      while (i < sql.length && sql[i] !== '`') i += 1;
-      i += 1;
+      i = Math.min(i, sql.length);
+      const body = closed ? sql.slice(from + 1, i - 1) : '';
+      const identifier = !(mysql && ch === '"');
+      if (identifier && PLAIN_WORD.test(body)) out += ` ${body} `;
+      else fill(from, i);
       continue;
     }
 
     // Postgres dollar quoting: $$ … $$ or $tag$ … $tag$. A function body
     // is full of semicolons, and this is the only thing that keeps them
-    // from being read as terminators.
-    if (ch === '$' && !mysql) {
-      const tag = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sql.slice(i));
+    // from being read as terminators. Never after an identifier character;
+    // see IDENT_CHAR.
+    if (ch === '$' && !mysql && !IDENT_CHAR.test(sql[i - 1] ?? '')) {
+      const tag = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
       if (tag) {
         const marker = tag[0];
         const close = sql.indexOf(marker, i + marker.length);
-        i = close < 0 ? sql.length : close + marker.length;
+        const end = close < 0 ? sql.length : close + marker.length;
+        fill(i, end);
+        i = end;
         continue;
       }
     }
 
-    if (ch === ';') {
-      push(i);
-      i += 1;
-      start = i;
-      continue;
-    }
-
+    out += ch;
     i += 1;
+  }
+  return out;
+}
+
+/// Split on semicolons that are actually statement terminators.
+///
+/// A fragment is a statement only if it has code in it: emptiness is read
+/// from the mask, with comments blanked and literals marked, so the comment
+/// after `select 1; -- c` and the nothing in `select 1;;` are not counted
+/// as statements of their own, while a fragment that is only a string is.
+export function splitStatements(sql: string, engine: Engine = 'postgres'): Statement[] {
+  const out: Statement[] = [];
+  const masked = scanSql(sql, engine, '\u0000');
+  let start = 0;
+
+  const push = (end: number) => {
+    const raw = sql.slice(start, end);
+    if (!masked.slice(start, end).trim()) return;
+    // Offsets bound the TRIMMED text. Whitespace between statements belongs
+    // to neither of them, and including it means replacing a statement eats
+    // the newline that separated it from the last — which silently welds two
+    // statements onto one line.
+    const lead = raw.length - raw.trimStart().length;
+    const trail = raw.length - raw.trimEnd().length;
+    out.push({ sql: raw.trim(), start: start + lead, end: end - trail });
+  };
+
+  for (let i = 0; i < masked.length; i += 1) {
+    if (masked[i] !== ';') continue;
+    push(i);
+    start = i + 1;
   }
 
   push(sql.length);
   return out;
+}
+
+/// The words every refusal from singleStatement carries. The refusal
+/// crosses from the connection host to main as a message, not as an error
+/// object, so this text is what main recognises it by; see
+/// isMultiStatementRefusal.
+export const MULTI_STATEMENT_REFUSAL = 'and EXPLAIN takes one';
+
+/// Whether an EXPLAIN failed because it was handed several statements: our
+/// own refusal above, Postgres declining several in one prepared statement,
+/// or a driver's own wording for the same.
+export function isMultiStatementRefusal(message: string): boolean {
+  return (
+    message.includes(MULTI_STATEMENT_REFUSAL) ||
+    /cannot insert multiple commands into a prepared statement|multiple statements|more than one statement|multi-?statement/i.test(message)
+  );
+}
+
+/// The one statement in `sql`, or a throw saying there was not exactly one.
+///
+/// For the paths that splice user text into a statement of their own —
+/// EXPLAIN is the one that matters — where "the rest of the text" would
+/// otherwise run as statements nobody looked at.
+export function singleStatement(sql: string, engine: Engine = 'postgres'): string {
+  const statements = splitStatements(sql, engine);
+  if (statements.length === 0) throw new Error('There is no statement to explain.');
+  if (statements.length > 1) {
+    throw new Error(
+      `That is ${statements.length} statements, ${MULTI_STATEMENT_REFUSAL}. Put the cursor in the one you want and explain that.`,
+    );
+  }
+  return statements[0].sql;
+}
+
+/// Calls that do something a read-only transaction does not stop.
+///
+/// `BEGIN READ ONLY` refuses writes to tables. It does not refuse ending
+/// someone else's session, reading a file off the server, reaching another
+/// database over dblink, taking an advisory lock, advancing a sequence, or
+/// changing a setting — every one of which is a SELECT. The agent path
+/// (src/mcp/tools.ts) is the one that runs a stranger's SQL, so it refuses
+/// these by name before anything is sent.
+///
+/// By name is a list, and a list has an end: a user-defined function that
+/// does any of this from inside is invisible here. What this buys is that
+/// the built-in ways to do it are not one SELECT away.
+const SIDE_EFFECTS: Array<{ re: RegExp; what: string }> = [
+  { re: /\bpg_(?:terminate|cancel)_backend\s*\(/i, what: 'ends or interrupts another session' },
+  { re: /\bdblink\w*\s*\(/i, what: 'opens a connection to another database' },
+  { re: /\blo_(?:import|export|unlink|creat|create|put|from_bytea|truncate\w*)\s*\(/i, what: 'reads or writes a large object or a server file' },
+  { re: /\bpg_(?:read_file|read_binary_file|ls_\w+|stat_file|file_\w+)\s*\(/i, what: "touches the server's filesystem" },
+  { re: /\bset_config\s*\(/i, what: 'changes a server setting' },
+  { re: /\bpg_(?:try_)?advisory\w*\s*\(/i, what: 'takes or releases an advisory lock' },
+  { re: /\b(?:nextval|setval)\s*\(/i, what: 'advances or resets a sequence' },
+  { re: /\bquery_to_xml\w*\s*\(/i, what: 'runs a statement held in a string' },
+  { re: /\bpg_(?:reload_conf|rotate_logfile|switch_wal|promote|create_restore_point)\s*\(/i, what: 'acts on the server itself' },
+  // Bare, or pg_catalog's own: `t.sleep (x)` is somebody's function in
+  // somebody's schema, not the built-in.
+  { re: /(?:(?<![.\w$])|(?<=\bpg_catalog\s*\.\s*))(?:pg_sleep\w*|sleep|benchmark)\s*\(/i, what: 'holds the connection busy on purpose' },
+  { re: /\b(?:get_lock|release_lock|release_all_locks)\s*\(/i, what: 'takes or releases a named lock' },
+  { re: /\binto\s+(?:outfile|dumpfile)\b/i, what: "writes a file on the server" },
+  { re: /\bload_extension\s*\(/i, what: 'loads native code into the database' },
+];
+
+/// A WITH-list entry's name and column list: `with lo_export(a) as (select
+/// …)` names a CTE, and the `(a)` after it is its columns, not arguments.
+/// Only directly after WITH (or WITH RECURSIVE) or a comma, with plain
+/// names in the parentheses, and only when AS opens a statement: a call in
+/// a FROM list with a column definition, `dblink(…) as (a int)`, is still
+/// the call it is.
+const CTE_HEAD = /(\bwith\s+(?:recursive\s+)?|,\s*)([A-Za-z_][\w$]*)(\s*\(\s*[A-Za-z_][\w$]*(?:\s*,\s*[A-Za-z_][\w$]*)*\s*\)\s*as\s*(?:not\s+)?(?:materialized\s*)?\(\s*(?:select|values|with|table|insert|update|delete)\b)/gi;
+
+/// What this statement does beyond reading, or null when nothing on the
+/// list above is in it. Matched against code only — a function name inside
+/// a string or a comment is text, not a call, and nor is a CTE's name.
+export function sideEffect(sql: string, engine: Engine = 'postgres'): string | null {
+  const code = maskSql(sql, engine).replace(CTE_HEAD, (_m, lead: string, name: string, rest: string) => lead + ' '.repeat(name.length) + rest);
+  // U&"…" spells an identifier in escapes, so `U&"pg\005fsleep"` is a call
+  // no name check can see. Nobody needs it to read a table.
+  const unicode = /\bu&/gi;
+  let m: RegExpExecArray | null;
+  while ((m = unicode.exec(code))) {
+    if (sql[m.index + 2] === '"') return 'spells an identifier in Unicode escapes';
+  }
+  for (const { re, what } of SIDE_EFFECTS) if (re.test(code)) return what;
+  return null;
 }
 
 /// Where a REPLACEMENT for a statement has to end.

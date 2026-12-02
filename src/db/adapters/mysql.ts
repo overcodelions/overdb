@@ -34,6 +34,7 @@ import type {
 import type { Cell, CellKind, ColumnMeta } from '../../shared/types';
 import { tlsOptions } from '../tls';
 import { detectVariant } from '../../shared/engines';
+import { singleStatement } from '../../shared/sqlGuard';
 import type { Variant } from '../../shared/engines';
 import { classifyMysqlProbeError, digestTruncated } from '../../shared/slowQueries';
 import { emptyHealth, type HealthScope, type HealthSnapshot, type PressureCounters } from '../../shared/health';
@@ -221,14 +222,33 @@ export class MysqlAdapter implements DbAdapter {
     };
     this.conn = await open(config, onFatal);
     this.sideConn = await open(config, onFatal);
+    this.timeoutSql = [];
     if (spec.statementTimeoutMs) {
       // MariaDB spells this max_statement_time and takes SECONDS as a
       // float; MySQL uses max_execution_time in milliseconds. Try each and
       // let the other fail — a missing timeout must not block connecting.
+      // The one that worked is kept, for reapplyTimeout.
       const seconds = spec.statementTimeoutMs / 1000;
-      await exec(this.conn, `set session max_statement_time = ${seconds}`).catch(() => undefined);
-      await exec(this.conn, `set session max_execution_time = ${spec.statementTimeoutMs}`).catch(() => undefined);
+      for (const sql of [
+        `set session max_statement_time = ${seconds}`,
+        `set session max_execution_time = ${Math.floor(spec.statementTimeoutMs)}`,
+      ]) {
+        if (await exec(this.conn, sql).then(() => true, () => false)) this.timeoutSql.push(sql);
+      }
     }
+  }
+
+  /// The timeout statements this server accepted at connect.
+  private timeoutSql: string[] = [];
+
+  /// Put the configured timeout back before a read.
+  ///
+  /// It is a SESSION variable, and `set session max_execution_time = 0` is
+  /// allowed inside a read-only transaction — so one read could switch the
+  /// prod timeout off for every read after it. MySQL has no transaction-
+  /// scoped SET, so the session value is simply set again each time.
+  private async reapplyTimeout(conn: MysqlConnection): Promise<void> {
+    for (const sql of this.timeoutSql) await exec(conn, sql).catch(() => undefined);
   }
 
   async ping(): Promise<{ ok: true; serverVersion: string; variant: Variant } | { ok: false; error: string }> {
@@ -281,7 +301,10 @@ export class MysqlAdapter implements DbAdapter {
     const sideConn = this.sideConn;
     const inTxn = this.txnOpen;
     const readOnly = !inTxn && (this.spec?.readOnly ?? true) && !opts.write;
-    if (readOnly) await exec(conn, 'start transaction read only');
+    if (readOnly) {
+      await this.reapplyTimeout(conn);
+      await exec(conn, 'start transaction read only');
+    }
     // Auto-commit write: its own transaction, closed when the handle is.
     // DDL auto-commits in MySQL regardless of this.
     else if (!inTxn && opts.write) await exec(conn, 'start transaction');
@@ -399,19 +422,40 @@ export class MysqlAdapter implements DbAdapter {
     return true;
   }
 
+  /// The Postgres adapter's locks, in MySQL's terms. One statement or none
+  /// (the connection already has multipleStatements off, so this is the
+  /// friendlier refusal rather than the only one).
+  ///
+  /// A read-only transaction only for EXPLAIN ANALYZE, which runs the
+  /// statement to time it. Plain EXPLAIN never executes what it plans, and
+  /// MySQL refuses to plan a write inside a read-only transaction at all
+  /// (ERROR 1792 on `EXPLAIN UPDATE …`), so wrapping every EXPLAIN in one
+  /// broke explaining any INSERT, UPDATE or DELETE.
   async explain(
     sql: string,
-    _analyze: boolean,
+    analyze: boolean,
     params?: unknown[],
   ): Promise<{ format: 'json' | 'text'; plan: string }> {
-    const rows = (await exec(
-      this.require(),
-      `explain format=json ${sql}`,
-      params ?? [],
-    )) as Array<Record<string, unknown>>;
-    const first = rows[0] ?? {};
-    const value = first.EXPLAIN ?? Object.values(first)[0];
-    return { format: 'json', plan: typeof value === 'string' ? value : JSON.stringify(value) };
+    const statement = singleStatement(sql, 'mysql');
+    const conn = this.require();
+    const guard = analyze && !this.txnOpen;
+    if (guard) {
+      await this.reapplyTimeout(conn);
+      await exec(conn, 'start transaction read only');
+    }
+    try {
+      // EXPLAIN ANALYZE answers in its tree format only (FORMAT=JSON with
+      // it is 8.3 and later), so it comes back as text.
+      const rows = (await exec(conn, analyze ? `explain analyze ${statement}` : `explain format=json ${statement}`, params ?? [])) as Array<
+        Record<string, unknown>
+      >;
+      const first = rows[0] ?? {};
+      const value = first.EXPLAIN ?? Object.values(first)[0];
+      const plan = typeof value === 'string' ? value : JSON.stringify(value);
+      return { format: analyze ? 'text' : 'json', plan };
+    } finally {
+      if (guard) await exec(conn, 'rollback').catch(() => undefined);
+    }
   }
 
   async introspect(opts: { schemas?: string[]; tables?: string[] }): Promise<SchemaSnapshot> {

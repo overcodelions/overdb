@@ -14,7 +14,7 @@
 //    connection running it — `pg_cancel_backend` has to come from
 //    somewhere else. The second client exists solely for that.
 
-import { Client } from 'pg';
+import { Client, type QueryConfig } from 'pg';
 import Cursor from 'pg-cursor';
 import type {
   ColumnInfo,
@@ -31,6 +31,7 @@ import type { Cell, CellKind, ColumnMeta, TableInfo } from '../../shared/types';
 import { tlsOptions } from '../tls';
 import { detectVariant, isRedshift } from '../../shared/engines';
 import type { Variant } from '../../shared/engines';
+import { singleStatement } from '../../shared/sqlGuard';
 import { classifyPgProbeError, PG_REDACTED } from '../../shared/slowQueries';
 import {
   emptyHealth,
@@ -186,7 +187,7 @@ export class PostgresAdapter implements DbAdapter {
     // the uncommitted work the user opened it to see.
     const inTxn = this.txnOpen;
     const readOnly = !inTxn && (this.spec?.readOnly ?? true) && !opts.write;
-    if (readOnly) await client.query('begin read only');
+    if (readOnly) await this.beginReadOnly(client);
     // Auto-commit write: its own transaction, closed when the handle is.
     else if (!inTxn && opts.write) await client.query('begin');
     const ownsTxn = !inTxn;
@@ -323,18 +324,39 @@ export class PostgresAdapter implements DbAdapter {
     return true;
   }
 
+  /// EXPLAIN splices the user's text into a statement of ours, which makes
+  /// it the one place a read can smuggle in a second statement. Three
+  /// separate locks on that door, because each covers a gap in the others:
+  ///
+  /// 1. More than one statement is refused before anything is sent.
+  /// 2. The extended protocol, always. Without parameters node-postgres
+  ///    uses the simple protocol, which runs every statement in the string
+  ///    — `select 1; drop table t` explained the SELECT and executed the
+  ///    DROP. A Parse message holds exactly one statement, so if the
+  ///    splitter is ever wrong the server refuses instead of running it.
+  /// 3. A read-only transaction around it, analyze or not, whenever the
+  ///    user has none open. EXPLAIN ANALYZE executes its statement, and a
+  ///    plain EXPLAIN of something with a volatile function in it can too.
+  ///
+  /// Inside a transaction the user opened, it rides that transaction, as
+  /// every other statement does — wrapping it would hide their own work.
   async explain(
     sql: string,
     analyze: boolean,
     params?: unknown[],
   ): Promise<{ format: 'json' | 'text'; plan: string }> {
-    const guard = analyze && !this.txnOpen && (this.spec?.readOnly ?? true);
-    if (guard) await this.require().query('begin read only');
+    const statement = singleStatement(sql, 'postgres');
+    const client = this.require();
+    const guard = !this.txnOpen;
+    if (guard) await this.beginReadOnly(client);
+    const run = (text: string) =>
+      // `queryMode` is read by pg's Query (8.13+) but absent from its types.
+      client.query({ text, values: params ?? [], queryMode: 'extended' } as QueryConfig);
     try {
       // Redshift's EXPLAIN takes no options at all — no FORMAT JSON, no
       // ANALYZE, no BUFFERS — and returns one text row per plan line.
       if (isRedshift(this.variant)) {
-        const r = await this.require().query(`explain ${sql}`, params);
+        const r = await run(`explain ${statement}`);
         return {
           format: 'text',
           plan: (r.rows as Array<Record<string, string>>)
@@ -343,10 +365,41 @@ export class PostgresAdapter implements DbAdapter {
         };
       }
       const opts = analyze ? '(format json, analyze, buffers)' : '(format json)';
-      const r = await this.require().query(`explain ${opts} ${sql}`, params);
+      const r = await run(`explain ${opts} ${statement}`);
       return { format: 'json', plan: String(r.rows[0]['QUERY PLAN']) };
     } finally {
-      if (guard) await this.require().query('commit').catch(() => undefined);
+      // Rollback, not commit: nothing in here should have changed anything,
+      // and a failed EXPLAIN leaves the transaction aborted anyway.
+      if (guard) await client.query('rollback').catch(() => undefined);
+    }
+  }
+
+  /// Whether this server took `set local statement_timeout`. Remembered so
+  /// a fork that refuses it costs one failed attempt, not one per read.
+  private setLocalWorks = true;
+
+  /// `begin read only`, with the configured statement timeout put back for
+  /// this transaction.
+  ///
+  /// The timeout in the connect config is a SESSION default, and `set
+  /// statement_timeout = 0` is a perfectly legal statement inside a
+  /// read-only transaction — so one read could switch the prod timeout off
+  /// for every read after it. SET LOCAL lasts until the transaction ends
+  /// and outranks the session value, so each read gets the ceiling the
+  /// connection was opened with whatever the session now says. Sent in the
+  /// same round trip as the BEGIN; both are our text, not the user's.
+  private async beginReadOnly(client: Client): Promise<void> {
+    const ms = this.spec?.statementTimeoutMs;
+    if (!ms || !this.setLocalWorks) {
+      await client.query('begin read only');
+      return;
+    }
+    try {
+      await client.query(`begin read only; set local statement_timeout = ${Math.max(1, Math.floor(ms))}`);
+    } catch {
+      this.setLocalWorks = false;
+      await client.query('rollback').catch(() => undefined);
+      await client.query('begin read only');
     }
   }
 

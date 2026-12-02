@@ -43,6 +43,11 @@ export interface ConnectSpec {
   /// match the real server, or verify-full becomes unusable behind a
   /// bastion and everybody downgrades to `require`.
   tlsServerName?: string;
+  /// Where the Amazon RDS CA bundle sits on this machine, when overdb ships
+  /// one. Resolved by main (src/main/connectSpec.ts) because only main knows
+  /// whether it is packaged; read here, and trusted only for an RDS, Aurora
+  /// or Redshift host with no CA file of its own — see src/db/tls.ts.
+  awsCaBundle?: string;
   /// sqlite only.
   file?: string;
   /// dynamodb only. Credentials come from the AWS provider chain — env,

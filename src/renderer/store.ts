@@ -414,14 +414,14 @@ export const useStore = create<State>((set, get) => ({
 
     // The secret is written under the connection's id and never read back
     // here — the renderer's relationship to credentials is write-only.
-    if (password) {
-      await window.overdb.invoke('conn:setSecret', { connectionId: id, value: password });
-      connection.secretRef = id;
-    }
+    if (password) connection.secretRef = id;
 
     const connections = [...get().connections, connection];
     set({ connections });
     await window.overdb.invoke('store:saveConnections', connections);
+    // After the save, not before: main binds a password to the endpoint of
+    // the connection it is for, and until the save there is no connection.
+    if (password) await window.overdb.invoke('conn:setSecret', { connectionId: id, value: password });
 
     // Connect immediately: an "added" connection that turns out to be
     // unreachable is worse than an error at the moment you typed it.
@@ -458,7 +458,7 @@ export const useStore = create<State>((set, get) => ({
     let secretRef: string | undefined;
     if (base.secretSource === 'stored') {
       if (password) {
-        await window.overdb.invoke('conn:setSecret', { connectionId: newId, value: password });
+        // Written after the save below, for the reason addConnection gives.
         secretRef = newId;
       } else if (source.secretRef) {
         const copied = await window.overdb.invoke('conn:copySecret', {
@@ -479,6 +479,9 @@ export const useStore = create<State>((set, get) => ({
     const connections = [...get().connections, connection];
     set({ connections });
     await window.overdb.invoke('store:saveConnections', connections);
+    if (base.secretSource === 'stored' && password) {
+      await window.overdb.invoke('conn:setSecret', { connectionId: newId, value: password });
+    }
     return newId;
   },
 
@@ -600,15 +603,41 @@ export const useStore = create<State>((set, get) => ({
   },
 
   async updateConnection(id, patch, password) {
-    if (password?.source === 'stored') {
-      await window.overdb.invoke('conn:setSecret', { connectionId: id, value: password.value });
-    } else if (password?.source === 'clear') {
+    if (password?.source === 'clear') {
       await window.overdb.invoke('conn:deleteSecret', id);
     }
 
+    const before = get().connections.find((c) => c.id === id);
     const connections = get().connections.map((c) => (c.id === id ? { ...c, ...patch } : c));
     set({ connections });
     await window.overdb.invoke('store:saveConnections', connections);
+    // The record first, then the password: main binds a stored password to
+    // the host, port, user and tunnel of the connection AS SAVED, so typing
+    // a new host and its password together has to land in this order or
+    // the password is bound to the old host.
+    if (password?.source === 'stored') {
+      await window.overdb.invoke('conn:setSecret', { connectionId: id, value: password.value });
+    }
+
+    // Main keeps writes and agent access only while the connection points
+    // where it did when they were turned on (src/main/store.ts settleArms),
+    // so this row's copy of them may now be stale. Main's is the truth.
+    const saved = (await window.overdb.invoke('store:load')).connections.find((c) => c.id === id);
+    if (saved) {
+      set((st) => ({
+        connections: st.connections.map((c) =>
+          c.id === id ? { ...c, writesEnabled: saved.writesEnabled, mcpExposed: saved.mcpExposed } : c,
+        ),
+      }));
+      const dropped = [
+        before?.writesEnabled && !saved.writesEnabled ? 'writes' : null,
+        before?.mcpExposed && !saved.mcpExposed ? 'agent access' : null,
+      ].filter(Boolean);
+      if (dropped.length) {
+        const what = dropped.join(' and ');
+        get().toast(`${what[0].toUpperCase()}${what.slice(1)} turned off: ${saved.name} now points somewhere else. Turn ${dropped.length > 1 ? 'them' : 'it'} back on if you mean to.`);
+      }
+    }
 
     // Settings only take effect on a fresh handshake, so reconnect rather
     // than leaving the old session running under the new label.

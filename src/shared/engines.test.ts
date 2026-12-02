@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { detectVariant, engineOf, variantFromDriver, variantTag } from './engines';
+import { detectVariant, engineOf, variantDefaults, variantFromDriver, variantTag, VARIANT_ORDER } from './engines';
 
 describe('detectVariant', () => {
   it('calls Redshift Redshift, not Postgres 8.0', () => {
@@ -63,5 +63,21 @@ describe('variant metadata', () => {
     expect(variantFromDriver('redshift')).toBe('redshift');
     expect(variantFromDriver('mariadb')).toBe('mariadb');
     expect(variantFromDriver('postgresql')).toBeUndefined();
+  });
+});
+
+describe('variantDefaults', () => {
+  it('starts every flavour that speaks TLS at verify-full, managed ones included', () => {
+    // Redshift and Aurora used to start at `require`, which encrypts to
+    // whoever answers. The shipped RDS bundle is what makes this possible.
+    for (const v of ['redshift', 'aurora-postgres', 'aurora-mysql', 'cockroach', 'postgres', 'mysql'] as const) {
+      expect(variantDefaults(v).ssl).toBe('verify-full');
+    }
+    expect(VARIANT_ORDER.map((v) => variantDefaults(v).ssl)).not.toContain('require');
+  });
+
+  it('keeps the ports', () => {
+    expect(variantDefaults('redshift').port).toBe(5439);
+    expect(variantDefaults('cockroach').port).toBe(26257);
   });
 });

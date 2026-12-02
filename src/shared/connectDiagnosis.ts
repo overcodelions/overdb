@@ -11,6 +11,7 @@
 // database (src/shared/connectDiagnosis.test.ts) and reused by the CLI.
 
 import type { Engine, SecretSource, SslMode } from './types';
+import { isAwsDatabaseHost } from './engines';
 
 /// A change to the form the user can accept with one click. `set` is a
 /// patch over the fields this dialog owns; a fix with no `set` is advice
@@ -197,16 +198,37 @@ export function diagnose(input: DiagnosisInput): ConnectDiagnosis {
     return { cause: 'The server does not offer TLS, and this connection is set to demand it.', fixes: [DISABLE_SSL] };
   }
   if (/self.signed certificate|unable to verify the first certificate|unable to get local issuer|CERT_|certificate has expired|Hostname\/IP does not match|altnames/i.test(e)) {
+    if (/Hostname\/IP does not match|altnames/i.test(e)) {
+      return {
+        cause: "The server's certificate verified, but it names a different host than the one this connection uses.",
+        // The chain is fine; the NAME is wrong. Dropping to `require`
+        // would throw away the verification that just worked.
+        fixes: [VERIFY_CA, RELAX_SSL],
+      };
+    }
+    // `require` verifies nothing, so a chain failure there means a CA file
+    // was set — require with a CA file is verify-ca (src/db/tls.ts) — and
+    // the file is what did not match. Offering "Set SSL to Require" back
+    // would be a button that changes nothing.
+    if (input.ssl === 'require') {
+      return {
+        cause:
+          "The server's certificate did not verify against the CA file set under SSL. Supply the CA " +
+          'file that signed it, or clear the CA file to encrypt without verifying.',
+        fixes: [TRUST_CA],
+      };
+    }
+    // Both ways out, said in the cause as well as offered as buttons:
+    // managed endpoints now default to verify-full, so this is the first
+    // thing a good many people will see, and neither way out is obvious.
+    const store = isAwsDatabaseHost(input.host)
+      ? "this machine's trust store or the Amazon RDS bundle overdb ships"
+      : "this machine's trust store";
     return {
       cause:
-        input.ssl === 'verify-full'
-          ? "The server's certificate did not verify against this machine's trust store."
-          : "The server's certificate was rejected.",
-      fixes: /Hostname\/IP does not match|altnames/i.test(e)
-        ? // The chain is fine; the NAME is wrong. Dropping to `require`
-          // would throw away the verification that just worked.
-          [VERIFY_CA, RELAX_SSL]
-        : [TRUST_CA, VERIFY_CA, RELAX_SSL],
+        `The server's certificate did not verify against ${store}. Supply the CA file that signed it, ` +
+        'or explicitly pick Require to encrypt without checking who answered.',
+      fixes: [TRUST_CA, VERIFY_CA, RELAX_SSL],
     };
   }
 
