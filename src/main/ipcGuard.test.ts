@@ -33,7 +33,12 @@ describe('isAppUrl', () => {
     const oddPage = { indexFile: odd };
     expect(isAppUrl(pathToFileURL(odd).href, oddPage)).toBe(true);
     // Every segment encoded the way a browser might, `(` and `)` included.
-    const browserish = 'file://' + odd.split('/').map((seg) => encodeURIComponent(seg).replace(/\(/g, '%28').replace(/\)/g, '%29')).join('/');
+    // Built from the URL's own path, not the native one: on Windows the
+    // native path has backslashes and a drive, and splitting it on `/` made
+    // a URL no browser would send. The drive's `:` stays as it is.
+    const browserish = 'file://' + new URL(pathToFileURL(odd).href).pathname.split('/')
+      .map((seg) => encodeURIComponent(decodeURIComponent(seg)).replace(/%3A/g, ':').replace(/\(/g, '%28').replace(/\)/g, '%29'))
+      .join('/');
     expect(browserish).not.toBe(pathToFileURL(odd).href);
     expect(isAppUrl(browserish, oddPage)).toBe(true);
     expect(isAppUrl(`${browserish}#/connections`, oddPage)).toBe(true);
