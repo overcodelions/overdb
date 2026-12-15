@@ -53,6 +53,11 @@ export interface ResultTab {
   /// statement they were edited into is the one to go back to when a filter
   /// is removed.
   baseSql?: string;
+  /// Kept through the next run instead of being replaced by it, so an
+  /// answer can sit beside the next one. Unpinning does not close the tab:
+  /// closing would shift the index a running batch writes to; the next run
+  /// drops it.
+  pinned?: boolean;
 }
 
 /// One line of the activity log. Separate from the result tabs on purpose:
@@ -144,6 +149,12 @@ interface QueryState {
   /// Cancel one line of the log, whichever connection it belongs to.
   cancelLogEntry(id: string): Promise<void>;
   setActive(index: number): void;
+  togglePinned(index: number): void;
+  /// Close result tabs relative to `index`. Pinned or not: closing is the
+  /// explicit act a pin only protects against the next run doing for you.
+  /// Refused while anything runs: a batch writes to its tabs by position,
+  /// and closing one in front of it would move them.
+  closeTabs(index: number, which: 'this' | 'others' | 'right' | 'all'): void;
   /// Cycles a column asc -> desc -> unsorted and re-runs that statement.
   sortBy(index: number, column: string, engine: Engine): Promise<void>;
   /// Sets or clears one column's filter and re-runs that statement.
@@ -289,12 +300,18 @@ export const useQuery = create<QueryState>((set, get) => ({
     // clicked away to another connection and that view is parked.
     const token = liveToken;
     cancelled.delete(token);
+    // Pinned tabs survive the run, in front; this batch's tabs follow them,
+    // so statement i of the batch is tab `base + i`. Only pins made on this
+    // connection: a tab re-sorts against the connection the view is on.
+    const prev = get();
+    const kept = prev.connectionId === connectionId ? prev.tabs.filter((t) => t.pinned) : [];
+    const base = kept.length;
     set({
       connectionId,
-      tabs: statements.map((s, i) => blankTab(i, s.sql)),
+      tabs: [...kept, ...statements.map((s, i) => blankTab(base + i, s.sql))],
       // Watching the log is a deliberate act — running something is not a
       // reason to yank you back to a grid you were not looking at.
-      active: standing(get().active) ?? 0,
+      active: standing(get().active) ?? base,
       running: true,
     });
 
@@ -305,7 +322,7 @@ export const useQuery = create<QueryState>((set, get) => ({
         patchView(token, (v) => ({
           running: false,
           tabs: v.tabs.map((t, i) =>
-            i === 0 ? { ...t, status: 'error', error: opened.error ?? 'Could not connect.' } : t,
+            i === base ? { ...t, status: 'error', error: opened.error ?? 'Could not connect.' } : t,
           ),
         }));
         return;
@@ -326,16 +343,16 @@ export const useQuery = create<QueryState>((set, get) => ({
     for (const [i, statement] of statements.entries()) {
       if (cancelled.has(token)) {
         patchTabs(token, (tabs) =>
-          tabs.map((t, j) => (j >= i && t.status === 'pending' ? { ...t, status: 'cancelled' } : t)),
+          tabs.map((t, j) => (j >= base + i && t.status === 'pending' ? { ...t, status: 'cancelled' } : t)),
         );
         break;
       }
       // Stop the batch at the first failure. Running statement three after
       // two blew up is how you get a confusing half-applied script.
-      if (readView(token)?.tabs[i - 1]?.status === 'error') {
+      if (i > 0 && readView(token)?.tabs[base + i - 1]?.status === 'error') {
         patchTabs(token, (tabs) =>
           tabs.map((t, j) =>
-            j >= i ? { ...t, status: 'error', error: 'Skipped — an earlier statement failed.' } : t,
+            j >= base + i ? { ...t, status: 'error', error: 'Skipped — an earlier statement failed.' } : t,
           ),
         );
         break;
@@ -366,7 +383,7 @@ export const useQuery = create<QueryState>((set, get) => ({
       if (bound.error) {
         const message = bound.error;
         patchTabs(token, (tabs) =>
-          tabs.map((t, j) => (j === i ? { ...t, status: 'error', error: message } : t)),
+          tabs.map((t, j) => (j === base + i ? { ...t, status: 'error', error: message } : t)),
         );
         set((st) => ({
           log: st.log.map((l) =>
@@ -389,7 +406,7 @@ export const useQuery = create<QueryState>((set, get) => ({
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         patchTabs(token, (tabs) =>
-          tabs.map((t, j) => (j === i ? { ...t, status: 'error', error: message } : t)),
+          tabs.map((t, j) => (j === base + i ? { ...t, status: 'error', error: message } : t)),
         );
         set((st) => ({
           log: st.log.map((l) =>
@@ -402,8 +419,8 @@ export const useQuery = create<QueryState>((set, get) => ({
       }
 
       patchView(token, (v) => ({
-        active: standing(v.active) ?? i,
-        tabs: v.tabs.map((t, j) => (j === i ? { ...t, runId, status: 'running' } : t)),
+        active: standing(v.active) ?? base + i,
+        tabs: v.tabs.map((t, j) => (j === base + i ? { ...t, runId, status: 'running' } : t)),
       }));
       set((st) => ({
         log: st.log.map((l) =>
@@ -431,7 +448,7 @@ export const useQuery = create<QueryState>((set, get) => ({
       // session log above is wiped by quitting; this is what answers "what
       // was that query I ran on Tuesday". Main decides what is worth
       // keeping (src/shared/history.ts) and does the fold.
-      const settled = readView(token)?.tabs[i];
+      const settled = readView(token)?.tabs[base + i];
       void useStore.getState().recordRun({
         connectionId,
         connectionName:
@@ -448,10 +465,10 @@ export const useQuery = create<QueryState>((set, get) => ({
 
       patchTabs(token, (tabs) =>
         tabs.map((t, j) =>
-          j === i && t.durationMs === null ? { ...t, durationMs: Date.now() - started } : t,
+          j === base + i && t.durationMs === null ? { ...t, durationMs: Date.now() - started } : t,
         ),
       );
-      const tab = readView(token)?.tabs[i];
+      const tab = readView(token)?.tabs[base + i];
       set((st) => ({
         log: st.log.map((l) =>
           l.id === logId
@@ -482,7 +499,7 @@ export const useQuery = create<QueryState>((set, get) => ({
     // Land on the first tab that failed, if any — the error is the thing
     // you need to see, not the last successful result.
     patchView(token, (v) => {
-      const failed = v.tabs.findIndex((t) => t.status === 'error');
+      const failed = v.tabs.findIndex((t, j) => j >= base && t.status === 'error');
       return failed >= 0 && standing(v.active) === null
         ? { running: false, active: failed }
         : { running: false };
@@ -543,6 +560,33 @@ export const useQuery = create<QueryState>((set, get) => ({
     // A killed statement may never produce a terminal event, so anything
     // waiting on this run is released here rather than left hanging.
     settle.get(entry.runId)?.();
+  },
+
+  togglePinned(index) {
+    set((st) => ({
+      tabs: st.tabs.map((t, j) => (j === index ? { ...t, pinned: !t.pinned } : t)),
+    }));
+  },
+
+  closeTabs(index, which) {
+    const { tabs, active, running } = get();
+    if (running || index < 0 || index >= tabs.length) return;
+    const keep = (j: number) =>
+      which === 'this' ? j !== index
+      : which === 'others' ? j === index
+      : which === 'right' ? j <= index
+      : false;
+    const next = tabs.filter((_, j) => keep(j));
+    // Stay on the tab you were looking at if it survived; otherwise the
+    // nearest survivor to its left. Log, Plan and the other panes are not
+    // result tabs and are left where they are.
+    let nextActive = active;
+    if (active >= 0 && active < tabs.length) {
+      let at = active;
+      while (at >= 0 && !keep(at)) at--;
+      nextActive = at >= 0 ? tabs.slice(0, at).filter((_, j) => keep(j)).length : 0;
+    }
+    set({ tabs: next, active: nextActive });
   },
 
   setActive(active) {

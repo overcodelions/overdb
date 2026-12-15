@@ -114,6 +114,65 @@ export function sqlLiteral(value: Cell, column: ColumnMeta, engine: Engine = 'po
   return `'${text.replace(/'/g, "''")}'`;
 }
 
+function rowObjects(columns: ColumnMeta[], rows: Cell[][]): Array<Record<string, unknown>> {
+  return rows.map((row) => {
+    const o: Record<string, unknown> = {};
+    columns.forEach((c, i) => {
+      const v = row[i];
+      o[c.name] = v !== null && typeof v === 'object' && '__bin' in v
+        ? { base64: v.b64, byteLength: v.byteLength, truncated: v.truncated }
+        : v;
+    });
+    return o;
+  });
+}
+
+/// Every result tab of a batch, in one file.
+///
+/// `lines` writes each row's values as they are, tab-separated, one row per
+/// line, no headers and no quoting: a one-column result that is already a
+/// line of JSON comes out as NDJSON, byte for byte. That is what makes it
+/// useful and also what makes it unsafe for arbitrary text — a value with a
+/// newline in it becomes two lines. NULL is an empty field.
+///
+/// `json` keeps every statement apart, with its columns, its rows as
+/// objects (NULL preserved), and whether it finished or was cut off.
+///
+/// Tabs that returned no grid (a write, an error) contribute no lines.
+export type ExportAllFormat = 'lines' | 'json';
+
+export interface ExportableTab {
+  sql: string;
+  status: string;
+  columns: ColumnMeta[];
+  rows: Cell[][];
+  truncated: boolean;
+  error: string | null;
+}
+
+export function exportAllResults(tabs: ExportableTab[], format: ExportAllFormat): string {
+  if (format === 'json') {
+    return JSON.stringify(
+      tabs.map((t) => ({
+        statement: t.sql.trim(),
+        status: t.status,
+        ...(t.error ? { error: t.error } : {}),
+        truncated: t.truncated,
+        columns: t.columns.map((c) => c.name),
+        rows: rowObjects(t.columns, t.rows),
+      })),
+      null,
+      2,
+    );
+  }
+  const lines: string[] = [];
+  for (const t of tabs) {
+    if (t.columns.length === 0) continue;
+    for (const row of t.rows) lines.push(row.map((v) => plain(v, '')).join('\t'));
+  }
+  return lines.length ? `${lines.join('\n')}\n` : '';
+}
+
 export function formatRows(
   columns: ColumnMeta[],
   rows: Cell[][],
@@ -143,17 +202,7 @@ export function formatRows(
     case 'json': {
       // The only format that preserves NULL exactly, which is worth saying
       // out loud in the UI when someone is exporting to compare results.
-      const objects = rows.map((row) => {
-        const o: Record<string, unknown> = {};
-        columns.forEach((c, i) => {
-          const v = row[i];
-          o[c.name] = v !== null && typeof v === 'object' && '__bin' in v
-            ? { base64: v.b64, byteLength: v.byteLength, truncated: v.truncated }
-            : v;
-        });
-        return o;
-      });
-      return JSON.stringify(objects, null, 2);
+      return JSON.stringify(rowObjects(columns, rows), null, 2);
     }
 
     case 'markdown': {
