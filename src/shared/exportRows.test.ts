@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from 'vitest';
-import { formatRows, insertTarget, spreadsheetSafe } from './exportRows';
+import { exportAllResults, formatRows, insertTarget, spreadsheetSafe } from './exportRows';
 import type { Cell, ColumnMeta } from './types';
 
 const col = (name: string, kind: ColumnMeta['kind'], table?: string): ColumnMeta => ({
@@ -219,5 +219,34 @@ describe('markdown escaping', () => {
     // backslash followed by a live separator.
     const out = formatRows([col('a', 'text')], [['back\\slash|pipe']], 'markdown');
     expect(out).toContain('back\\\\slash\\|pipe');
+  });
+});
+
+describe('exportAllResults', () => {
+  const col = (name: string) => ({ name }) as never;
+  const tabs = [
+    { sql: 'select a', status: 'done', columns: [col('ndjson')], rows: [['{"id":"a:1","html":"<p>x\\ny</p>"}'], ['{"id":"a:2"}']], truncated: false, error: null },
+    { sql: 'update t', status: 'done', columns: [], rows: [], truncated: false, error: null },
+    { sql: 'select b', status: 'done', columns: [col('ndjson')], rows: [['{"id":"b:1"}']], truncated: true, error: null },
+    { sql: 'select c', status: 'error', columns: [], rows: [], truncated: false, error: 'boom' },
+  ];
+
+  it('writes one-column JSON results as NDJSON, values untouched', () => {
+    expect(exportAllResults(tabs as never, 'lines')).toBe(
+      '{"id":"a:1","html":"<p>x\\ny</p>"}\n{"id":"a:2"}\n{"id":"b:1"}\n',
+    );
+  });
+
+  it('tab-separates columns and writes NULL as empty', () => {
+    const t = [{ sql: 's', status: 'done', columns: [col('a'), col('b')], rows: [[1, null]], truncated: false, error: null }];
+    expect(exportAllResults(t as never, 'lines')).toBe('1\t\n');
+  });
+
+  it('keeps every statement apart in json, with its status and NULLs', () => {
+    const out = JSON.parse(exportAllResults(tabs as never, 'json'));
+    expect(out).toHaveLength(4);
+    expect(out[0]).toMatchObject({ statement: 'select a', columns: ['ndjson'], rows: [{ ndjson: '{"id":"a:1","html":"<p>x\\ny</p>"}' }, { ndjson: '{"id":"a:2"}' }] });
+    expect(out[2].truncated).toBe(true);
+    expect(out[3]).toMatchObject({ status: 'error', error: 'boom', rows: [] });
   });
 });

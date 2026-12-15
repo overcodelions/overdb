@@ -36,7 +36,7 @@ import { ConnectionState } from './WriteControls';
 import { AgentsChip } from './AgentsChip';
 import { useAgentActivity } from './agentActivity';
 import { Dropdown, MenuDivider, MenuItem } from './Menu';
-import { Chevron, Dots, Lines, Play, PlanIcon, SetIcon, Sparkle, Stop, TableGrid, Wand } from './Icons';
+import { Chevron, Dots, Lines, Pin, Play, PlanIcon, SetIcon, Sparkle, Stop, TableGrid, Wand } from './Icons';
 import { TAG_TEXT } from './engineTags';
 import { variantLabel } from '@shared/engines';
 import { QueryError } from './QueryError';
@@ -67,6 +67,7 @@ import {
   shapeFromTableInfo,
 } from '@shared/dynamo';
 import { ensureTerminated, formatSql } from '@shared/formatSql';
+import { exportAllResults, type ExportAllFormat } from '@shared/exportRows';
 import { bufferLabel, buffersFor, relocate } from '@shared/buffers';
 import { suggestionBlock } from '@shared/suggestion';
 import { ResultGrid } from './ResultGrid';
@@ -519,7 +520,41 @@ export function QueryPane(): JSX.Element {
     }
   };
   const switchSchema = useStore((s) => s.switchSchema);
-  const { tabs, active, running, run, cancel, setActive, sortBy, filterBy, runEdit } = useQuery();
+  const { tabs, active, running, run, cancel, setActive, togglePinned, closeTabs, sortBy, filterBy, runEdit } = useQuery();
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; index: number } | null>(null);
+  const [exportMenu, setExportMenu] = useState<{ x: number; y: number } | null>(null);
+
+  /// Every result tab into one file. Says what is missing rather than
+  /// leaving a short file to look complete: a tab cut off at the row cap,
+  /// one that failed, one that never finished.
+  const exportAll = async (format: ExportAllFormat) => {
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[T:]/g, '-');
+    const ext = format === 'json' ? 'json' : 'ndjson';
+    const data = exportAllResults(tabs, format);
+    const rows = tabs.reduce((n, t) => n + (t.columns.length ? t.rows.length : 0), 0);
+    try {
+      const res = await window.overdb.invoke('app:saveFile', {
+        suggestedName: `results-${stamp}.${ext}`,
+        data,
+        extensions: format === 'json' ? ['json'] : ['ndjson', 'txt', 'tsv'],
+        message: `${rows.toLocaleString()} rows from ${tabs.length} result${tabs.length === 1 ? '' : 's'}`,
+      });
+      if (res.error) return toast(res.error, 'error');
+      if (!res.saved) return;
+      const cut = tabs.filter((t) => t.truncated || t.status === 'cancelled').length;
+      const failed = tabs.filter((t) => t.status === 'error').length;
+      const caveats = [
+        cut ? `${cut} cut off at the row limit or cancelled` : '',
+        failed ? `${failed} failed` : '',
+      ].filter(Boolean);
+      toast(
+        `Saved ${rows.toLocaleString()} rows to ${res.path}${caveats.length ? ` — ${caveats.join(', ')}` : ''}`,
+        caveats.length ? 'error' : undefined,
+      );
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
 
   /// Whether a standing pane has the whole main column.
   ///
@@ -1718,21 +1753,85 @@ export function QueryPane(): JSX.Element {
       {!paneFull && (
       <div className="flex items-stretch gap-px shrink-0 border-y border-card bg-surface-muted overflow-x-auto">
           {tabs.map((t, i) => (
-            <button
+            // The pin is a sibling of the tab, not inside it: a button in a
+            // button is invalid, and the click would select the tab too.
+            <div
               key={i}
-              onClick={() => setActive(i)}
-              title={t.sql}
-              className={`px-3 py-1.5 text-[11px] whitespace-nowrap border-b-2 ${
-                i === active
-                  ? 'border-accent text-ink'
-                  : 'border-transparent text-ink-faint hover:text-ink-muted'
+              className={`group flex items-stretch border-b-2 ${
+                i === active ? 'border-accent' : 'border-transparent'
               }`}
             >
-              <span className="tabular-nums opacity-60 mr-1.5">{i + 1}</span>
-              {label(t)}
-              <TabStatus tab={t} />
-            </button>
+              <button
+                onClick={() => setActive(i)}
+                onAuxClick={(e) => {
+                  if (e.button === 1) closeTabs(i, 'this');
+                }}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setTabMenu({ x: e.clientX, y: e.clientY, index: i });
+                }}
+                title={t.sql}
+                className={`pl-3 pr-1 py-1.5 text-[11px] whitespace-nowrap ${
+                  i === active ? 'text-ink' : 'text-ink-faint hover:text-ink-muted'
+                }`}
+              >
+                <span className="tabular-nums opacity-60 mr-1.5">{i + 1}</span>
+                {label(t)}
+                <TabStatus tab={t} />
+              </button>
+              <button
+                onClick={() => togglePinned(i)}
+                title={t.pinned ? 'Unpin: the next run replaces it' : 'Pin: keep this result when you run again'}
+                aria-label={t.pinned ? 'Unpin result' : 'Pin result'}
+                aria-pressed={!!t.pinned}
+                className={`pl-1 pr-2.5 flex items-center ${
+                  t.pinned
+                    ? 'text-accent'
+                    : 'text-ink-faint opacity-0 group-hover:opacity-100 focus-visible:opacity-100 hover:text-ink-muted'
+                }`}
+              >
+                <Pin />
+              </button>
+            </div>
           ))}
+          {tabMenu && (
+            <Dropdown open at={tabMenu} onClose={() => setTabMenu(null)} label={`Result ${tabMenu.index + 1}`} width={220}>
+              <MenuItem
+                label={tabs[tabMenu.index]?.pinned ? 'Unpin' : 'Pin'}
+                onSelect={() => { togglePinned(tabMenu.index); setTabMenu(null); }}
+              />
+              <MenuDivider />
+              <MenuItem
+                label="Export all results as lines…"
+                detail="Values only, one row per line — a one-column JSON result is NDJSON"
+                disabled={running}
+                onSelect={() => { setTabMenu(null); void exportAll('lines'); }}
+              />
+              <MenuItem
+                label="Export all results as JSON…"
+                detail="Every statement with its columns and rows"
+                disabled={running}
+                onSelect={() => { setTabMenu(null); void exportAll('json'); }}
+              />
+              <MenuDivider />
+              {(
+                [
+                  ['this', 'Close', true],
+                  ['others', 'Close others', tabs.length > 1],
+                  ['right', 'Close to the right', tabMenu.index < tabs.length - 1],
+                  ['all', 'Close all', true],
+                ] as const
+              ).map(([which, text, applies]) => (
+                <MenuItem
+                  key={which}
+                  label={text}
+                  detail={running ? 'Not while a statement is running' : undefined}
+                  disabled={running || !applies}
+                  onSelect={() => { closeTabs(tabMenu.index, which); setTabMenu(null); }}
+                />
+              ))}
+            </Dropdown>
+          )}
           {bufferPlan && (
             <button
               onClick={() => setActive(-1)}
@@ -1747,6 +1846,36 @@ export function QueryPane(): JSX.Element {
             </button>
           )}
           <div className="flex-1" />
+          {tabs.length > 0 && (
+            // Sticky so it stays in reach when a long batch's tabs scroll the
+            // strip sideways. The menu opens at the button's place on screen:
+            // anchored inside the strip, its overflow would clip it.
+            <button
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                setExportMenu({ x: r.left, y: r.bottom });
+              }}
+              disabled={running}
+              title={running ? 'Not while a statement is running' : 'Save every result tab to one file'}
+              className="sticky right-0 shrink-0 px-3 py-1.5 text-[11px] whitespace-nowrap bg-surface-muted border-l border-card text-ink-faint hover:text-ink-muted disabled:opacity-40 disabled:hover:text-ink-faint"
+            >
+              Export all…
+            </button>
+          )}
+          {exportMenu && (
+            <Dropdown open at={exportMenu} onClose={() => setExportMenu(null)} label="Export all results" width={300}>
+              <MenuItem
+                label="As lines…"
+                detail="Values only, one row per line — a one-column JSON result is NDJSON"
+                onSelect={() => { setExportMenu(null); void exportAll('lines'); }}
+              />
+              <MenuItem
+                label="As JSON…"
+                detail="Every statement with its columns and rows"
+                onSelect={() => { setExportMenu(null); void exportAll('json'); }}
+              />
+            </Dropdown>
+          )}
       </div>
       )}
 

@@ -49,6 +49,14 @@ export function Stop({ className = 'w-2.5 h-2.5' }: Props): JSX.Element {
   );
 }
 
+export function Pin({ className = 'w-2.5 h-2.5' }: Props): JSX.Element {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
+      <path d="M12 17v5M9 3h6l-1 7 4 4H6l4-4z" />
+    </svg>
+  );
+}
+
 export function TableGrid({ className = 'w-[13px] h-[13px]' }: Props): JSX.Element {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={className} aria-hidden="true">
