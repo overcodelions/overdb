@@ -130,14 +130,22 @@ export function takeLines(pending: string, spec: ConnectSpec | undefined, max = 
 function relayOutput(proc: UtilityProcess, spec: () => ConnectSpec): void {
   const relay = (stream: NodeJS.ReadableStream | null | undefined, out: NodeJS.WriteStream) => {
     if (!stream) return;
+    // Main's stdout is whatever launched the app: a terminal that may since
+    // have closed. Unlistened, that EPIPE is an uncaught exception in the
+    // Electron main process; losing the relay is the lesser harm.
+    // Node never destroys stdout, but `writable` goes false after the error.
+    if (out.listenerCount('error') === 0) out.on('error', () => undefined);
+    const write = (text: string) => {
+      if (out.writable) out.write(text);
+    };
     let pending = '';
     stream.on('data', (b: Buffer) => {
       const taken = takeLines(pending + b.toString('utf-8'), spec());
       pending = taken.pending;
-      for (const line of taken.lines) out.write(`${line}\n`);
+      for (const line of taken.lines) write(`${line}\n`);
     });
     stream.on('end', () => {
-      if (pending) out.write(`${scrub(pending, spec())}\n`);
+      if (pending) write(`${scrub(pending, spec())}\n`);
       pending = '';
     });
   };
