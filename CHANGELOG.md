@@ -7,6 +7,16 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.4.3] - 2026-12-15
+
+### Added
+- **Pin a result** to keep it through the next run on that connection. Pinned tabs stay in front and the new results follow them. (#221)
+- **Close result tabs** from a tab's right-click menu: this one, the others, those to the right, or all. Middle-click closes one. Closing waits until nothing is running. (#222)
+- **Export all…** saves every result tab to one file, as plain lines or as JSON. A one-column JSON result saved as lines is NDJSON. It tells you when a result was cut off, cancelled or failed. (#223)
+
+### Fixed
+- **No more "write EPIPE" crash** when the terminal that launched overdb has closed. (#220)
+
 ## [0.4.2] - 2026-12-01
 
 A security release (#215).
@@ -806,7 +816,9 @@ A security release (#215).
 - DynamoDB has no server-side read-only session. Use read-only IAM credentials
   for a durable production boundary.
 
-[Unreleased]: https://github.com/overcodelions/overdb/compare/v0.4.1...HEAD
+[Unreleased]: https://github.com/overcodelions/overdb/compare/v0.4.3...HEAD
+[0.4.3]: https://github.com/overcodelions/overdb/compare/v0.4.2...v0.4.3
+[0.4.2]: https://github.com/overcodelions/overdb/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/overcodelions/overdb/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/overcodelions/overdb/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/overcodelions/overdb/compare/v0.2.3...v0.3.0
