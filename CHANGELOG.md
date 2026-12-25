@@ -11,6 +11,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 - **Updated `cross-spawn` to 7.1.2,** which fixes a critical command injection on Windows and two related advisories. overdb itself doesn't appear to reach the affected code; the build tools use it. (#230)
+- **Updated `mysql2` to 3.25.0,** which fixes a SQL injection on MySQL servers running with `NO_BACKSLASH_ESCAPES`.
+- **Updated the build and test tools' `tar`, `axios` and `parse5`** to clear their high-severity advisories. None of them ship in the app.
 
 ## [0.4.3] - 2026-12-15
 
