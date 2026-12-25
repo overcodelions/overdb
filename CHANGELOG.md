@@ -7,6 +7,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-25
+
+### Security
+- **Updated `cross-spawn` to 7.1.2,** which fixes a critical command injection on Windows and two related advisories. overdb itself doesn't appear to reach the affected code; the build tools use it. (#230)
+
 ## [0.4.3] - 2026-12-15
 
 ### Added
@@ -816,7 +821,8 @@ A security release (#215).
 - DynamoDB has no server-side read-only session. Use read-only IAM credentials
   for a durable production boundary.
 
-[Unreleased]: https://github.com/overcodelions/overdb/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/overcodelions/overdb/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/overcodelions/overdb/compare/v0.4.3...v0.5.0
 [0.4.3]: https://github.com/overcodelions/overdb/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/overcodelions/overdb/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/overcodelions/overdb/compare/v0.4.0...v0.4.1
