@@ -659,8 +659,22 @@ export const useStore = create<State>((set, get) => ({
     // Settings only take effect on a fresh handshake, so reconnect rather
     // than leaving the old session running under the new label.
     await window.overdb.invoke('conn:close', id);
-    set((st) => ({ schemas: { ...st.schemas, [id]: undefined } }));
-    return window.overdb.invoke('conn:open', id);
+    // Both were read as the old login, on the old server. Kept, the picker
+    // goes on offering only the schemas the previous user could see.
+    const inUse = !!get().schemaList[id] ||
+      (get().selection?.kind === 'connection' && get().selection?.id === id);
+    set((st) => {
+      const { [id]: _list, ...schemaList } = st.schemaList;
+      return { schemas: { ...st.schemas, [id]: undefined }, schemaList };
+    });
+    const opened = await window.overdb.invoke('conn:open', id);
+    // Nothing else re-reads them: the editor loads on a change of
+    // connection, and this is the same one. Not awaited, so a slow catalog
+    // doesn't hold the dialog open.
+    if (opened.ok && inUse) {
+      void get().loadSchema(id, { force: true }).then(() => get().loadSchemaList(id));
+    }
+    return opened;
   },
 
   async loadSchema(connectionId, opts = {}) {

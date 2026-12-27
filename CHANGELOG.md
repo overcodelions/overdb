@@ -13,6 +13,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 - **The first query tab closes like any other** instead of staying behind empty, and closing the only tab clears the editor. (#235, #236)
+- **Editing a connection refreshes its schema list.** After a change of user or host, the picker kept showing only the schemas the old login could see. (#238)
+- **Completion keeps working after you edit a connection.** Its table catalog was cleared and not read again until you selected another connection and came back. (#239)
 
 ## [0.5.0] - 2026-12-25
 
