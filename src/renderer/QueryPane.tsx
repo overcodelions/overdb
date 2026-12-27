@@ -353,6 +353,8 @@ export function QueryPane(): JSX.Element {
   const setBuffer = useStore((s) => s.setBuffer);
   const newBuffer = useStore((s) => s.newBuffer);
   const closeBufferAsking = useStore((s) => s.closeBufferAsking);
+  const reopenBuffer = useStore((s) => s.reopenBuffer);
+  const canReopen = useStore((s) => !!conn && s.closedBuffers.some((c) => c.connectionId === conn.id));
   const selectBuffer = useStore((s) => s.selectBuffer);
   const activeBuffer = useStore((s) => (conn ? s.activeBuffer[conn.id] : undefined));
   const bufferSchema = useStore((s) => s.bufferSchema);
@@ -522,6 +524,7 @@ export function QueryPane(): JSX.Element {
   const switchSchema = useStore((s) => s.switchSchema);
   const { tabs, active, running, run, cancel, setActive, togglePinned, closeTabs, sortBy, filterBy, runEdit } = useQuery();
   const [tabMenu, setTabMenu] = useState<{ x: number; y: number; index: number } | null>(null);
+  const [bufferMenu, setBufferMenu] = useState<{ x: number; y: number; key: string } | null>(null);
   const [exportMenu, setExportMenu] = useState<{ x: number; y: number } | null>(null);
 
   /// Every result tab into one file. Says what is missing rather than
@@ -1594,6 +1597,10 @@ export function QueryPane(): JSX.Element {
         {bufferKeys.map((key) => (
           <div
             key={key}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              setBufferMenu({ x: e.clientX, y: e.clientY, key });
+            }}
             className={`group flex items-center gap-1 pl-3 pr-1.5 py-1 text-[11px] whitespace-nowrap border-b-2 ${
               key === bufferKey
                 ? 'border-accent text-ink'
@@ -1634,6 +1641,33 @@ export function QueryPane(): JSX.Element {
         >
           +
         </button>
+        {bufferMenu && conn && bufferKeys.includes(bufferMenu.key) && (
+          <Dropdown open at={bufferMenu} onClose={() => setBufferMenu(null)} label="Query tab" width={220}>
+            {(
+              [
+                ['this', 'Close', true],
+                ['others', 'Close others', bufferKeys.length > 1],
+                ['left', 'Close to the left', bufferKeys.indexOf(bufferMenu.key) > 0],
+                ['right', 'Close to the right', bufferKeys.indexOf(bufferMenu.key) < bufferKeys.length - 1],
+                ['all', 'Close all', true],
+              ] as const
+            ).map(([which, text, applies]) => (
+              <MenuItem
+                key={which}
+                label={text}
+                disabled={!applies}
+                onSelect={() => { setBufferMenu(null); closeBufferAsking(conn.id, bufferMenu.key, which); }}
+              />
+            ))}
+            <MenuDivider />
+            <MenuItem
+              label="Reopen closed tab"
+              kbd="⇧⌘T"
+              disabled={!canReopen}
+              onSelect={() => { setBufferMenu(null); reopenBuffer(conn.id); }}
+            />
+          </Dropdown>
+        )}
       </div>
       )}
 
@@ -1818,6 +1852,7 @@ export function QueryPane(): JSX.Element {
                 [
                   ['this', 'Close', true],
                   ['others', 'Close others', tabs.length > 1],
+                  ['left', 'Close to the left', tabMenu.index > 0],
                   ['right', 'Close to the right', tabMenu.index < tabs.length - 1],
                   ['all', 'Close all', true],
                 ] as const

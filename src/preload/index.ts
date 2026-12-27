@@ -19,6 +19,7 @@ type InvokeChannel = keyof IPCInvokeMap;
 const CHANNELS: readonly string[] = Object.freeze([
   'store:load', 'store:saveConnections', 'store:saveGroups', 'store:saveEnvSets',
   'store:saveSettings', 'store:saveBuffer', 'store:dropBuffer', 'store:saveBufferState',
+  'store:saveClosedBuffers',
   'store:saveAskThread', 'store:recordRun', 'store:clearHistory', 'store:saveQueries',
   'store:saveParams',
   'app:version', 'app:openExternal', 'app:showLog', 'app:pickSqliteFile', 'app:pickFolder',

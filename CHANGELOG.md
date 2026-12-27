@@ -7,6 +7,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+- **Close query tabs in groups** from a tab's right-click menu: this one, the others, those to the left or right, or all. It asks once for the lot. Result tabs get **Close to the left** too. (#233)
+- **Reopen a closed query tab** with ⇧⌘T, from the File menu or from a tab's right-click menu. Its text and schema come back, in the same place. The last 25 per connection are kept, across restarts. (#234)
+
+### Fixed
+- **The first query tab closes like any other** instead of staying behind empty, and closing the only tab clears the editor. (#235, #236)
+
 ## [0.5.0] - 2026-12-25
 
 ### Security

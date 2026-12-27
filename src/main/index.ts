@@ -357,6 +357,9 @@ function registerIpc(): void {
   ipcMain.handle('store:saveBufferState', (_e, args: StoreSnapshot['bufferState']) =>
     Store.saveBufferState(args),
   );
+  ipcMain.handle('store:saveClosedBuffers', (_e, closed: StoreSnapshot['closedBuffers']) =>
+    Store.saveClosedBuffers(closed),
+  );
 
   ipcMain.handle(
     'store:saveAskThread',

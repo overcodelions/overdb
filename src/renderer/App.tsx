@@ -82,7 +82,8 @@ export function App(): JSX.Element {
         if (!item || !tk.proxies.some((p) => p.source === item.source && p.running)) return;
         e.preventDefault();
         if (!isTarget(tk, item.source, item.target)) void routeTo(item);
-      } else if (mod && e.key.toLowerCase() === 't') {
+      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 't') {
+        // Not with ⇧: that is the File menu's Reopen Closed Tab.
         // A clean slate on the connection you are looking at. Only when one
         // is selected — there is nothing to open a tab on otherwise.
         const sel = useStore.getState().selection;

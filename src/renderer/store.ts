@@ -22,7 +22,17 @@ import {
   type ParamScope,
   type ParamSlot,
 } from '@shared/params';
-import { bufferLabel, buffersFor, nextBufferKey, ownsBuffer } from '@shared/buffers';
+import {
+  bufferLabel,
+  buffersFor,
+  CLOSED_KEPT,
+  closes,
+  nextBufferKey,
+  ownsBuffer,
+  rememberClosed,
+  type ClosedBuffer,
+  type CloseWhich,
+} from '@shared/buffers';
 import { copyName } from '@shared/copyName';
 import { SAMPLE_ENVS, SAMPLE_SET_NAME, sampleEnvOf } from '@shared/sample';
 import type { RepoLinkOwner } from '@shared/overcliHandoff';
@@ -120,6 +130,8 @@ interface State {
   /// back on acme_dm instead of running against whatever the last tab left
   /// the session on.
   bufferSchema: Record<string, string>;
+  /// Closed query tabs, newest last — see StoreSnapshot.closedBuffers.
+  closedBuffers: ClosedBuffer[];
   /// Ask threads per connection, loaded from disk and written back after
   /// every turn. They used to live inside the panel, which meant closing it
   /// threw the conversation away — and there was no way to look up what you
@@ -287,12 +299,14 @@ interface State {
   /// Opens an empty tab on a connection and switches to it.
   /// Returns the new tab's key, so a caller can put something in it.
   newBuffer(connectionId: string): string;
-  /// Closes one. The last tab is emptied rather than removed — a connection
-  /// always has somewhere to type.
-  closeBuffer(connectionId: string, key: string): void;
-  /// Closes one the way its × does — asking first when there is a query in
-  /// it. Without a key, the tab in front.
-  closeBufferAsking(connectionId: string, key?: string): void;
+  /// Closes these tabs and remembers them for `reopenBuffer`. Closing every
+  /// one leaves a blank tab — a connection always has somewhere to type.
+  closeBuffers(connectionId: string, keys: string[]): void;
+  /// Closes the way a tab's × does — asking first, once, when there is a
+  /// query in any of them. Without a key, the tab in front.
+  closeBufferAsking(connectionId: string, key?: string, which?: CloseWhich): void;
+  /// Brings back the tab closed last on this connection.
+  reopenBuffer(connectionId: string): void;
   selectBuffer(connectionId: string, key: string): void;
   applyBufferSchema(connectionId: string, key: string): Promise<void>;
   persistBufferState(): void;
@@ -324,6 +338,7 @@ export const useStore = create<State>((set, get) => ({
   buffers: {},
   activeBuffer: {},
   bufferSchema: {},
+  closedBuffers: [],
   activeSchema: {},
   connState: {},
   txnState: {},
@@ -346,6 +361,7 @@ export const useStore = create<State>((set, get) => ({
       buffers: snapshot.buffers ?? {},
       activeBuffer: snapshot.bufferState?.active ?? {},
       bufferSchema: snapshot.bufferState?.schema ?? {},
+      closedBuffers: snapshot.closedBuffers ?? [],
       askThreads: snapshot.askThreads ?? {},
       history: snapshot.history ?? [],
       savedQueries: snapshot.savedQueries ?? [],
@@ -521,7 +537,8 @@ export const useStore = create<State>((set, get) => ({
     }
     const activeBuffer = { ...get().activeBuffer };
     delete activeBuffer[id];
-    set({ connections, groups, envSets, selection: cleared, buffers, bufferSchema, activeBuffer });
+    const closedBuffers = get().closedBuffers.filter((c) => c.connectionId !== id);
+    set({ connections, groups, envSets, selection: cleared, buffers, bufferSchema, activeBuffer, closedBuffers });
     // A placeholder value keyed to this connection goes with it. Nothing
     // could ever resolve it again, and it would be handed to the window on
     // every launch from now on.
@@ -722,6 +739,9 @@ export const useStore = create<State>((set, get) => ({
     // the same work, and inheriting nothing would make the FIRST switch
     // away from it silently move the session.
     const inherited = get().activeSchema[connectionId];
+    // The tab you are leaving may be one the map has never heard of either.
+    const untouched = buffersFor(connectionId, get().buffers).filter((k) => !(k in get().buffers));
+    for (const k of untouched) get().setBuffer(k, '');
     set((st) => ({
       buffers: { ...st.buffers, [key]: '' },
       activeBuffer: { ...st.activeBuffer, [connectionId]: key },
@@ -732,46 +752,110 @@ export const useStore = create<State>((set, get) => ({
     return key;
   },
 
-  closeBuffer(connectionId, key) {
+  closeBuffers(connectionId, closing) {
     const keys = buffersFor(connectionId, get().buffers);
-    if (keys.length <= 1) {
-      get().setBuffer(key, '');
-      return;
-    }
-    // Land on the neighbour to the left, or the first tab when closing the
-    // first — the same place your eye already is.
-    const at = keys.indexOf(key);
-    const nextActive = keys[at > 0 ? at - 1 : 1];
+    const gone = keys.filter((k) => closing.includes(k));
+    if (gone.length === 0) return;
+    const left = keys.filter((k) => !gone.includes(k));
+    const was = get().activeBuffer[connectionId];
+    const front = was && keys.includes(was) ? was : keys[0];
+
+    const closedBuffers = rememberClosed(
+      get().closedBuffers,
+      connectionId,
+      gone.map((key) => ({ connectionId, key, text: get().buffers[key] ?? '', schema: get().bufferSchema[key] })),
+    );
     const buffers = { ...get().buffers };
-    delete buffers[key];
     const bufferSchema = { ...get().bufferSchema };
-    delete bufferSchema[key];
+    // Stay on the tab in front if it survived. Otherwise the neighbour to
+    // its left, or the first one left — the same place your eye already is.
+    let next = front;
+    if (left.length === 0) {
+      // Somewhere to type, under a key of its own: the editor reads its text
+      // once, when it mounts, so emptying the tab under the same key left
+      // the old query on screen.
+      next = nextBufferKey(connectionId, buffers);
+      buffers[next] = '';
+      const schema = get().activeSchema[connectionId];
+      if (schema) bufferSchema[next] = schema;
+    } else if (!left.includes(front)) {
+      const before = keys.slice(0, keys.indexOf(front)).filter((k) => left.includes(k));
+      next = before[before.length - 1] ?? left[0];
+    }
+    for (const key of gone) {
+      delete buffers[key];
+      delete bufferSchema[key];
+    }
     set((st) => ({
       buffers,
       bufferSchema,
-      activeBuffer: { ...st.activeBuffer, [connectionId]: nextActive },
+      closedBuffers,
+      activeBuffer: { ...st.activeBuffer, [connectionId]: next },
     }));
-    void window.overdb.invoke('store:dropBuffer', { key });
+    void window.overdb.invoke('store:saveClosedBuffers', closedBuffers);
+    if (left.length === 0) void window.overdb.invoke('store:saveBuffer', { key: next, text: '' });
+    for (const key of gone) void window.overdb.invoke('store:dropBuffer', { key });
     get().persistBufferState();
-    void get().applyBufferSchema(connectionId, nextActive);
+    if (next !== front) void get().applyBufferSchema(connectionId, next);
   },
 
-  closeBufferAsking(connectionId, key) {
+  closeBufferAsking(connectionId, key, which = 'this') {
     const keys = buffersFor(connectionId, get().buffers);
     const active = get().activeBuffer[connectionId];
     const target = key ?? (active && keys.includes(active) ? active : keys[0]);
-    const text = (get().buffers[target] ?? '').trim();
-    if (!text) {
-      get().closeBuffer(connectionId, target);
+    const index = keys.indexOf(target);
+    if (index < 0) return;
+    const closing = keys.filter((_, at) => closes(which, index, at));
+    // Once for the lot, and only about the tabs with something in them.
+    const written = closing.map((k) => (get().buffers[k] ?? '').trim()).filter(Boolean);
+    if (written.length === 0) {
+      get().closeBuffers(connectionId, closing);
       return;
     }
+    const one = closing.length === 1;
     get().askConfirm({
-      title: `Close ${bufferLabel(text)}?`,
-      body: 'The query in this tab is discarded. Nothing that already ran is affected.',
-      confirmLabel: 'Close tab',
+      title: one ? `Close ${bufferLabel(written[0])}?` : `Close ${closing.length} tabs?`,
+      body: written.length > CLOSED_KEPT
+        ? `Only the last ${CLOSED_KEPT} can be reopened with ⇧⌘T. Nothing that already ran is affected.`
+        : `⇧⌘T reopens ${one ? 'it' : 'them, one at a time'}. Nothing that already ran is affected.`,
+      confirmLabel: one ? 'Close tab' : 'Close tabs',
       destructive: true,
-      onConfirm: () => get().closeBuffer(connectionId, target),
+      onConfirm: () => get().closeBuffers(connectionId, closing),
     });
+  },
+
+  reopenBuffer(connectionId) {
+    const list = get().closedBuffers;
+    const last = list.filter((c) => c.connectionId === connectionId).pop();
+    if (!last) {
+      get().toast('No closed tabs to reopen on this connection.');
+      return;
+    }
+    const closedBuffers = list.filter((c) => c !== last);
+    const buffers = { ...get().buffers };
+    const bufferSchema = { ...get().bufferSchema };
+    const open = buffersFor(connectionId, buffers);
+    // Its old place, unless a tab opened since has taken it.
+    const key = open.includes(last.key) ? nextBufferKey(connectionId, buffers) : last.key;
+    // The blank tab that closing everything left behind has done its job.
+    const blank = open.length === 1 && !(buffers[open[0]] ?? '').trim() ? open[0] : null;
+    if (blank) {
+      delete buffers[blank];
+      delete bufferSchema[blank];
+    }
+    buffers[key] = last.text;
+    if (last.schema) bufferSchema[key] = last.schema;
+    set((st) => ({
+      buffers,
+      bufferSchema,
+      closedBuffers,
+      activeBuffer: { ...st.activeBuffer, [connectionId]: key },
+    }));
+    void window.overdb.invoke('store:saveBuffer', { key, text: last.text });
+    if (blank) void window.overdb.invoke('store:dropBuffer', { key: blank });
+    void window.overdb.invoke('store:saveClosedBuffers', closedBuffers);
+    get().persistBufferState();
+    void get().applyBufferSchema(connectionId, key);
   },
 
   selectBuffer(connectionId, key) {

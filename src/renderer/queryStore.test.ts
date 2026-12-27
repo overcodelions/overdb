@@ -141,6 +141,14 @@ describe('closing result tabs', () => {
     expect(useQuery.getState().active).toBe(0);
   });
 
+  it('closes to the left', async () => {
+    await three();
+    useQuery.getState().setActive(0);
+    useQuery.getState().closeTabs(1, 'left');
+    expect(sqls()).toEqual(['select 2', 'select 3']);
+    expect(useQuery.getState().active).toBe(0);
+  });
+
   it('moves to the nearest survivor on the left when the shown tab closes', async () => {
     await three();
     useQuery.getState().setActive(2);

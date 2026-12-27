@@ -61,6 +61,7 @@ export function installMenu(send: (command: MenuCommand) => void): void {
         // The window moves to ⇧⌘W: a window holding every connection is too
         // much to lose to the key you press to tidy up one scratchpad.
         { label: 'Close Tab', accelerator: 'CmdOrCtrl+W', click: () => send('closeTab') },
+        { label: 'Reopen Closed Tab', accelerator: 'Shift+CmdOrCtrl+T', click: () => send('reopenTab') },
         ...(isMac
           ? ([{ role: 'close', label: 'Close Window', accelerator: 'Shift+CmdOrCtrl+W' }] as MenuItemConstructorOptions[])
           : ([
