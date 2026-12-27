@@ -478,6 +478,7 @@ export const SHORTCUTS: { title: string; items: [keys: string, what: string][] }
       ['Tab', 'Accept the highlighted completion'],
       ['⌘T', 'New tab on this connection'],
       ['⌘W', 'Close the tab — ⇧⌘W closes the window'],
+      ['⇧⌘T', 'Reopen the last tab you closed on this connection'],
       ['⌘I', 'Ask about this database'],
       ['Esc', 'Cancel a running statement, on the server'],
     ],

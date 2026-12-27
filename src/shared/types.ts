@@ -13,6 +13,7 @@
 export type AiTool = 'claude' | 'codex' | 'gemini';
 
 export type { Engine, Variant } from './engines';
+import type { ClosedBuffer } from './buffers';
 import type { HandoffDraft } from './overcliHandoff';
 import type { HostedConnection, OvercliOrg, PushState } from './hostedConnection';
 import type { AgentContext, AgentContextSetting, TenantRef } from './agentContext';
@@ -496,6 +497,9 @@ export interface StoreSnapshot {
     /// currently set.
     schema: Record<string, string>;
   };
+  /// Query tabs closed lately, newest last, so ⇧⌘T can bring one back —
+  /// after a restart too, since quitting is no reason to lose a query.
+  closedBuffers: ClosedBuffer[];
   /// Statements you have run, newest first, rolled up per statement.
   ///
   /// Durable, which is the whole point: the session log answers "what did
@@ -599,6 +603,7 @@ export interface IPCInvokeMap {
   'store:saveBuffer': (args: { key: string; text: string }) => void;
   'store:dropBuffer': (args: { key: string }) => void;
   'store:saveBufferState': (args: StoreSnapshot['bufferState']) => void;
+  'store:saveClosedBuffers': (closed: ClosedBuffer[]) => void;
   /// One connection's Ask thread. Written after each turn: a conversation
   /// that vanishes when the panel closes is not a conversation.
   'store:saveAskThread': (args: { connectionId: string; turns: AskTurn[] }) => void;
@@ -1196,6 +1201,7 @@ export type MenuCommand =
   | 'importConnections'
   | 'newEnvSet'
   | 'closeTab'
+  | 'reopenTab'
   | 'sample'
   | 'zoomIn'
   | 'zoomOut'

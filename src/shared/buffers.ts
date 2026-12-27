@@ -33,16 +33,53 @@ function suffix(connectionId: string, key: string): number | null {
 
 /// Every buffer for a connection, in tab order.
 ///
-/// The base key is always first and always present, even when the map has
-/// never heard of it: a connection you have not typed into yet still needs
-/// somewhere to type.
+/// The base key comes first when it is there. It is also the answer when
+/// nothing is: a connection you have not typed into yet still needs
+/// somewhere to type. With other tabs open it can be closed like any of
+/// them — listing it regardless left an empty tab nothing could remove.
 export function buffersFor(connectionId: string, buffers: Record<string, string>): string[] {
   const extras = Object.keys(buffers)
     .map((key) => ({ key, n: suffix(connectionId, key) }))
     .filter((x): x is { key: string; n: number } => x.n !== null)
     .sort((a, b) => a.n - b.n)
     .map((x) => x.key);
-  return [connectionId, ...extras];
+  return connectionId in buffers || extras.length === 0 ? [connectionId, ...extras] : extras;
+}
+
+/// Which tabs a close acts on, relative to the one it was asked from.
+export type CloseWhich = 'this' | 'others' | 'left' | 'right' | 'all';
+
+/// Whether the tab at `at` closes when `which` is asked of the one at
+/// `index`. Shared by the query tabs and the result tabs, so the same words
+/// in the two menus cannot come to mean different things.
+export function closes(which: CloseWhich, index: number, at: number): boolean {
+  switch (which) {
+    case 'this': return at === index;
+    case 'others': return at !== index;
+    case 'left': return at < index;
+    case 'right': return at > index;
+    case 'all': return true;
+  }
+}
+
+/// A closed tab, kept so it can be opened again.
+export interface ClosedBuffer {
+  connectionId: string;
+  /// Where it was. Tabs are ordered by key, so taking the same one back
+  /// puts the tab back in its place.
+  key: string;
+  text: string;
+  schema?: string;
+}
+
+/// Per connection, so a busy one cannot push out another's.
+export const CLOSED_KEPT = 25;
+
+/// Add tabs just closed on one connection, newest last. Blank ones are not
+/// worth a reopen, and would make the shortcut look like it did nothing.
+export function rememberClosed(list: ClosedBuffer[], connectionId: string, closed: ClosedBuffer[]): ClosedBuffer[] {
+  const mine = [...list.filter((c) => c.connectionId === connectionId), ...closed.filter((c) => c.text.trim())];
+  return [...list.filter((c) => c.connectionId !== connectionId), ...mine.slice(-CLOSED_KEPT)];
 }
 
 /// Highest suffix in use plus one — not "count + 1". Closing tab 2 of 3 and

@@ -7,6 +7,7 @@ import { withPartiqlCondition, type PartiqlFilterOp } from '@shared/dynamo';
 import { sortRows } from '@shared/sortRows';
 import { previewUpdate } from '@shared/rowEdit';
 import { bindFor, paramSlots, previewBound, resolveParams, unfilledParams } from '@shared/params';
+import { closes, type CloseWhich } from '@shared/buffers';
 import { useStore } from './store';
 import { useBuilds } from './buildsStore';
 import { useFanout } from './fanoutStore';
@@ -154,7 +155,7 @@ interface QueryState {
   /// explicit act a pin only protects against the next run doing for you.
   /// Refused while anything runs: a batch writes to its tabs by position,
   /// and closing one in front of it would move them.
-  closeTabs(index: number, which: 'this' | 'others' | 'right' | 'all'): void;
+  closeTabs(index: number, which: CloseWhich): void;
   /// Cycles a column asc -> desc -> unsorted and re-runs that statement.
   sortBy(index: number, column: string, engine: Engine): Promise<void>;
   /// Sets or clears one column's filter and re-runs that statement.
@@ -571,11 +572,7 @@ export const useQuery = create<QueryState>((set, get) => ({
   closeTabs(index, which) {
     const { tabs, active, running } = get();
     if (running || index < 0 || index >= tabs.length) return;
-    const keep = (j: number) =>
-      which === 'this' ? j !== index
-      : which === 'others' ? j === index
-      : which === 'right' ? j <= index
-      : false;
+    const keep = (j: number) => !closes(which, index, j);
     const next = tabs.filter((_, j) => keep(j));
     // Stay on the tab you were looking at if it survived; otherwise the
     // nearest survivor to its left. Log, Plan and the other panes are not
@@ -980,6 +977,10 @@ function runMenuCommand(command: MenuCommand): void {
       // ⌘W would close something you cannot see.
       if (st.sheet || st.paletteOpen || st.confirm) return;
       if (st.selection?.kind === 'connection') st.closeBufferAsking(st.selection.id);
+      return;
+    case 'reopenTab':
+      if (st.sheet || st.paletteOpen || st.confirm) return;
+      if (st.selection?.kind === 'connection') st.reopenBuffer(st.selection.id);
       return;
   }
 }

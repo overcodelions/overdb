@@ -3,9 +3,11 @@ import {
   bufferKey,
   bufferLabel,
   buffersFor,
+  CLOSED_KEPT,
   nextBufferKey,
   ownsBuffer,
   relocate,
+  rememberClosed,
 } from './buffers';
 
 // Split so the source never holds twelve digits in a row: a UUID's last
@@ -27,6 +29,25 @@ describe('buffersFor', () => {
   it('does not pick up another connection tabs', () => {
     const buffers = { [C]: '', [bufferKey(OTHER, 1)]: '' };
     expect(buffersFor(C, buffers)).toEqual([C]);
+  });
+});
+
+describe('the first tab', () => {
+  it('goes when it is closed and others are open', () => {
+    expect(buffersFor(C, { [bufferKey(C, 1)]: 'select 1' })).toEqual([bufferKey(C, 1)]);
+  });
+});
+
+describe('rememberClosed', () => {
+  const tab = (connectionId: string, n: number, text = `select ${n}`) => ({ connectionId, key: bufferKey(connectionId, n), text });
+
+  it('keeps the newest per connection and skips blank tabs', () => {
+    const many = Array.from({ length: CLOSED_KEPT + 5 }, (_, i) => tab(C, i));
+    const list = rememberClosed([tab(OTHER, 1)], C, [...many, tab(C, 99, '  ')]);
+    expect(list.filter((c) => c.connectionId === OTHER)).toHaveLength(1);
+    const mine = list.filter((c) => c.connectionId === C);
+    expect(mine).toHaveLength(CLOSED_KEPT);
+    expect(mine[mine.length - 1].text).toBe(`select ${CLOSED_KEPT + 4}`);
   });
 });
 

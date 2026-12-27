@@ -37,7 +37,7 @@ function storePath(): string {
 function emptyState(): StoreSnapshot {
   return {
     connections: [], groups: [], envSets: [], settings: { ...DEFAULT_SETTINGS },
-    buffers: {}, bufferState: { active: {}, schema: {} }, askThreads: {},
+    buffers: {}, bufferState: { active: {}, schema: {} }, closedBuffers: [], askThreads: {},
     history: [], savedQueries: [], params: [],
   };
 }
@@ -58,6 +58,7 @@ function loadFromDisk(): StoreSnapshot {
         active: parsed?.bufferState?.active ?? {},
         schema: parsed?.bufferState?.schema ?? {},
       },
+      closedBuffers: parsed?.closedBuffers ?? [],
       askThreads: parsed?.askThreads ?? {},
       history: parsed?.history ?? [],
       savedQueries: parsed?.savedQueries ?? [],
@@ -235,6 +236,10 @@ export const Store = {
     current().bufferState = bufferState;
     save();
   },
+  saveClosedBuffers(closed: StoreSnapshot['closedBuffers']): void {
+    current().closedBuffers = closed;
+    save();
+  },
   /// One connection's Ask thread, replaced wholesale — a thread is small and
   /// a partial write of a conversation is worse than a whole one.
   saveAskThread(connectionId: string, turns: AskTurn[]): void {
@@ -283,6 +288,7 @@ export const Store = {
   /// nothing could ever open or clean up.
   dropBuffers(connectionId: string): void {
     const state = current();
+    state.closedBuffers = (state.closedBuffers ?? []).filter((c) => c.connectionId !== connectionId);
     if (!state.buffers) return;
     for (const key of Object.keys(state.buffers)) {
       if (ownsBuffer(connectionId, key)) delete state.buffers[key];
